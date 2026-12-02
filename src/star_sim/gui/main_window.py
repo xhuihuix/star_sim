@@ -33,6 +33,8 @@ from PySide6.QtWidgets import (
 from star_sim.core.catalog import generate_synthetic_catalog, load_mat_catalog
 from star_sim.core.types import AnomalySpec, CameraModel, SimConfig, SimulatedScene, StarCatalog
 from star_sim.io.exporter import export_scene, load_scene
+from star_sim.core.psf import centered_psf_norm
+from star_sim.sim.motion import attitude_to_radec
 from .workers import SimulationWorker
 
 
@@ -118,11 +120,37 @@ class StarSimMainWindow(QMainWindow):
         cam_form.addRow("随机种子 Seed:", self.spin_seed)
         left_layout.addWidget(cam_group)
 
+        # Initial attitude: independent of the subsequent angular velocity.
+        attitude_group = QGroupBox("初始姿态 / 光轴指向 (ICRF)")
+        attitude_form = QFormLayout(attitude_group)
+        self.cmb_attitude = QComboBox()
+        self.cmb_attitude.addItem("随机姿态（由 Seed 决定）", "random")
+        self.cmb_attitude.addItem("手动指定 RA / Dec / Roll", "manual")
+        self.spin_ra = self._make_double_spin(0.0, 360.0, 0.0, 6, step=1.0)
+        self.spin_dec = self._make_double_spin(-90.0, 90.0, 0.0, 6, step=1.0)
+        self.spin_roll = self._make_double_spin(-180.0, 180.0, 0.0, 6, step=1.0)
+        self.spin_ra.setWrapping(True)
+        self.spin_roll.setWrapping(True)
+        attitude_form.addRow("姿态模式:", self.cmb_attitude)
+        attitude_form.addRow("光轴赤经 RA [°]:", self.spin_ra)
+        attitude_form.addRow("光轴赤纬 Dec [°]:", self.spin_dec)
+        attitude_form.addRow("初始滚转 Roll [°]:", self.spin_roll)
+        hint_attitude = QLabel("Roll=0：天北朝上、赤经增大方向朝左；正角使星图顺时针旋转。")
+        hint_attitude.setWordWrap(True)
+        attitude_form.addRow(hint_attitude)
+        self.btn_reuse_attitude = QPushButton("采用预览首帧姿态")
+        self.btn_reuse_attitude.setEnabled(False)
+        self.btn_reuse_attitude.clicked.connect(self._reuse_initial_attitude)
+        attitude_form.addRow(self.btn_reuse_attitude)
+        self.cmb_attitude.currentIndexChanged.connect(self._on_attitude_changed)
+        self._on_attitude_changed()
+        left_layout.addWidget(attitude_group)
+
         # 3. 光度与噪声参数
         photo_group = QGroupBox("光度、背景与噪声")
         photo_form = QFormLayout(photo_group)
         self.spin_mag_limit = self._make_double_spin(1.0, 12.0, 6.5, 2, step=0.25)
-        self.spin_flux0 = self._make_double_spin(1e3, 1e7, 150000.0, 0, step=10000.0)
+        self.spin_flux0 = self._make_double_spin(1.0, 1e7, SimConfig().flux_mag0_dn, 2, step=100.0)
         self.spin_bg = self._make_double_spin(0.0, 30000.0, 1200.0, 1, step=100.0)
         self.spin_grad_x = self._make_double_spin(-5.0, 5.0, 0.05, 3, step=0.01)
         self.spin_grad_y = self._make_double_spin(-5.0, 5.0, 0.08, 3, step=0.01)
@@ -136,7 +164,37 @@ class StarSimMainWindow(QMainWindow):
         photo_form.addRow("背景梯度 Y [DN/px]:", self.spin_grad_y)
         photo_form.addRow("噪声标准差 σ0 [DN]:", self.spin_sigma0)
         photo_form.addRow("帧间抖动 σ [px]:", self.spin_jitter)
+        self.lbl_mag0_snr = QLabel()
+        self.lbl_mag0_snr.setWordWrap(True)
+        photo_form.addRow("0 等星匹配 SNR:", self.lbl_mag0_snr)
+        self.btn_flux75 = QPushButton("按当前 PSF / 噪声设为 SNR 75")
+        self.btn_flux75.clicked.connect(self._set_flux_for_snr75)
+        photo_form.addRow(self.btn_flux75)
+        for spin in (self.spin_flux0, self.spin_psf, self.spin_sigma0):
+            spin.valueChanged.connect(self._update_mag0_snr)
+        self._update_mag0_snr()
         left_layout.addWidget(photo_group)
+
+        snr_group = QGroupBox("光度模式 / 少星受控实验")
+        snr_form = QFormLayout(snr_group)
+        self.cmb_photometry = QComboBox()
+        self.cmb_photometry.addItem("星表物理相对光度", "catalog")
+        self.cmb_photometry.addItem("受控峰值 SNR（非物理光度）", "controlled")
+        self.spin_bright_count = self._make_int_spin(1, 30, 2)
+        self.spin_bright_snr = self._make_double_spin(0.1, 500, 12, 2, step=0.5)
+        self.spin_weak_min = self._make_double_spin(0, 100, 0.5, 2, step=0.1)
+        self.spin_weak_max = self._make_double_spin(0, 100, 1.5, 2, step=0.1)
+        snr_form.addRow("模式:", self.cmb_photometry)
+        snr_form.addRow("持续亮星数:", self.spin_bright_count)
+        snr_form.addRow("亮星居中峰值 SNR:", self.spin_bright_snr)
+        snr_form.addRow("弱星居中峰值 SNR 下限:", self.spin_weak_min)
+        snr_form.addRow("弱星居中峰值 SNR 上限:", self.spin_weak_max)
+        hint = QLabel("保持星号、星等与运动几何；仅调整渲染通量。实际检测 SNR 不等于目标值。")
+        hint.setWordWrap(True)
+        snr_form.addRow(hint)
+        self.cmb_photometry.currentIndexChanged.connect(self._on_photometry_changed)
+        self._on_photometry_changed()
+        left_layout.addWidget(snr_group)
 
         # 4. 异常注入组
         anom_group = QGroupBox("异常注入 (可选)")
@@ -178,12 +236,12 @@ class StarSimMainWindow(QMainWindow):
         self.btn_save.setEnabled(False)
         self.btn_save.clicked.connect(self._on_save_scene)
 
-        btn_load_scene = QPushButton("打开已保存场景...")
-        btn_load_scene.clicked.connect(self._on_open_saved_scene)
+        self.btn_load_scene = QPushButton("打开已保存场景...")
+        self.btn_load_scene.clicked.connect(self._on_open_saved_scene)
 
         left_layout.addWidget(self.btn_generate)
         left_layout.addWidget(self.btn_save)
-        left_layout.addWidget(btn_load_scene)
+        left_layout.addWidget(self.btn_load_scene)
         left_layout.addStretch(1)
 
         # --- 中央：pyqtgraph 图像 + 直方图 + 帧控制 ---
@@ -264,8 +322,8 @@ class StarSimMainWindow(QMainWindow):
         self.lbl_scene_summary.setWordWrap(True)
         right_layout.addWidget(self.lbl_scene_summary)
 
-        self.star_table = QTableWidget(0, 5)
-        self.star_table.setHorizontalHeaderLabels(["星号", "星等", "X", "Y", "SNR"])
+        self.star_table = QTableWidget(0, 6)
+        self.star_table.setHorizontalHeaderLabels(["星号", "星等", "X", "Y", "峰值 SNR*", "匹配 SNR"])
         self.star_table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
         self.star_table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
         self.star_table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
@@ -343,6 +401,40 @@ class StarSimMainWindow(QMainWindow):
         self._anomalies.clear()
         self.lbl_anom_count.setText("当前异常数: 0")
 
+    def _on_attitude_changed(self, *_args) -> None:
+        manual = self.cmb_attitude.currentData() == "manual"
+        for spin in (self.spin_ra, self.spin_dec, self.spin_roll):
+            spin.setEnabled(manual)
+
+    def _reuse_initial_attitude(self) -> None:
+        if self._scene is None:
+            return
+        ra, dec, roll = attitude_to_radec(self._scene.R_true[0])
+        self.cmb_attitude.setCurrentIndex(self.cmb_attitude.findData("manual"))
+        self.spin_ra.setValue(ra)
+        self.spin_dec.setValue(dec)
+        self.spin_roll.setValue(roll)
+
+    def _update_mag0_snr(self, *_args) -> None:
+        if hasattr(self, "cmb_photometry") and self.cmb_photometry.currentData() == "controlled":
+            self.lbl_mag0_snr.setText("受控模式不使用此通量")
+            return
+        norm = centered_psf_norm(self.spin_psf.value())
+        value = self.spin_flux0.value() * norm / self.spin_sigma0.value()
+        self.lbl_mag0_snr.setText(f"{value:.2f}（理想居中）")
+
+    def _set_flux_for_snr75(self) -> None:
+        norm = centered_psf_norm(self.spin_psf.value())
+        self.spin_flux0.setValue(75.0 * self.spin_sigma0.value() / norm)
+
+    def _on_photometry_changed(self, *_args) -> None:
+        controlled = self.cmb_photometry.currentData() == "controlled"
+        self.spin_flux0.setEnabled(not controlled)
+        self.btn_flux75.setEnabled(not controlled)
+        self._update_mag0_snr()
+        for spin in (self.spin_bright_count, self.spin_bright_snr, self.spin_weak_min, self.spin_weak_max):
+            spin.setEnabled(controlled)
+
     def _collect_params(self) -> tuple[CameraModel, SimConfig, int]:
         for spin in self.findChildren(QAbstractSpinBox):
             spin.interpretText()
@@ -353,6 +445,8 @@ class StarSimMainWindow(QMainWindow):
             psf_sigma_px=float(self.spin_psf.value()),
         )
         cfg = SimConfig(
+            attitude_mode=self.cmb_attitude.currentData(),
+            ra_deg=self.spin_ra.value(), dec_deg=self.spin_dec.value(), roll_deg=self.spin_roll.value(),
             frames=int(self.spin_frames.value()),
             frame_interval_s=float(self.spin_dt.value()),
             omega_cam_deg_s=(
@@ -368,13 +462,23 @@ class StarSimMainWindow(QMainWindow):
             sigma0_dn=float(self.spin_sigma0.value()),
             jitter_sigma_px=float(self.spin_jitter.value()),
             quantize_uint16=True,
+            photometry_mode=self.cmb_photometry.currentData(),
+            bright_count=self.spin_bright_count.value(),
+            bright_peak_snr=self.spin_bright_snr.value(),
+            weak_peak_snr_min=self.spin_weak_min.value(),
+            weak_peak_snr_max=self.spin_weak_max.value(),
         )
         return cam, cfg, int(self.spin_seed.value())
 
     def _on_generate_preview(self) -> None:
-        if self._thread is not None and self._thread.isRunning():
+        if self._thread is not None:
             return
-        cam, cfg, seed = self._collect_params()
+        try:
+            cam, cfg, seed = self._collect_params()
+        except ValueError as exc:
+            QMessageBox.warning(self, "参数错误", str(exc))
+            return
+        self.btn_load_scene.setEnabled(False)
         self.btn_generate.setEnabled(False)
         self.statusBar().showMessage("正在后台渲染星图序列...")
 
@@ -387,20 +491,27 @@ class StarSimMainWindow(QMainWindow):
         self._worker.finished.connect(self._thread.quit)
         self._worker.failed.connect(self._thread.quit)
         self._thread.finished.connect(self._worker.deleteLater)
+        self._thread.finished.connect(self._on_thread_finished)
         self._thread.finished.connect(self._thread.deleteLater)
         self._thread.start()
 
-    def _on_sim_finished(self, scene: SimulatedScene) -> None:
+    def closeEvent(self, event) -> None:
+        if self._thread is not None:
+            self._thread.quit()
+            self._thread.wait()
+        super().closeEvent(event)
+
+    def _on_thread_finished(self) -> None:
         self._thread = None
         self._worker = None
         self.btn_generate.setEnabled(True)
+        self.btn_load_scene.setEnabled(True)
+
+    def _on_sim_finished(self, scene: SimulatedScene) -> None:
         self._set_scene(scene)
         self.statusBar().showMessage("预览生成完成（尚未写入磁盘）")
 
     def _on_sim_failed(self, err: str) -> None:
-        self._thread = None
-        self._worker = None
-        self.btn_generate.setEnabled(True)
         QMessageBox.critical(self, "仿真失败", err)
         self.statusBar().showMessage("仿真失败")
 
@@ -410,6 +521,7 @@ class StarSimMainWindow(QMainWindow):
         self._scene = scene
         self._current_frame = 0
         self.btn_save.setEnabled(True)
+        self.btn_reuse_attitude.setEnabled(True)
         self.slider_frame.blockSignals(True)
         self.slider_frame.setRange(0, max(scene.num_frames - 1, 0))
         self.slider_frame.setValue(0)
@@ -463,9 +575,13 @@ class StarSimMainWindow(QMainWindow):
 
         truth_k = self._scene.stars_per_frame[k]
         w_deg = np.rad2deg(self._scene.omega_cam_rad_s)
+        snr_name = "旧 L2 SNR" if truth_k.snr_matched_approx is None else "峰值 SNR"
+        ra, dec, roll = attitude_to_radec(self._scene.R_true[k])
         self.lbl_scene_summary.setText(
+            f"当前姿态: RA={ra:.4f}°, Dec={dec:.4f}°, Roll={roll:.4f}°\n"
             f"分辨率: {self._scene.camera.width}×{self._scene.camera.height} | "
             f"数据类型: {img.dtype} | 当前帧星数: {truth_k.star_ids.shape[0]}\n"
+            f"模式: {self._scene.config.photometry_mode} | {snr_name}≥6: {np.sum(truth_k.snr_peak_approx >= 6)} | {snr_name}≤2: {np.sum(truth_k.snr_peak_approx <= 2)}\n"
             f"三轴角速度: ({w_deg[0]:.3f}, {w_deg[1]:.3f}, {w_deg[2]:.3f}) deg/s"
         )
 
@@ -474,7 +590,7 @@ class StarSimMainWindow(QMainWindow):
             spots = []
             for i in range(truth_k.star_ids.shape[0]):
                 mag = float(truth_k.mags[i])
-                color = "#00e5ff" if mag <= 4.5 else "#76ff03"
+                color = "#00e5ff" if truth_k.snr_peak_approx[i] >= 6 else "#76ff03"
                 spots.append(
                     {
                         "pos": (float(truth_k.xy_true_px[i, 0]), float(truth_k.xy_true_px[i, 1])),
@@ -482,7 +598,7 @@ class StarSimMainWindow(QMainWindow):
                     }
                 )
                 if self.chk_show_labels.isChecked():
-                    txt = pg.TextItem(f"#{int(truth_k.star_ids[i])} ({mag:.1f}m)", color=color, anchor=(0.0, 1.0))
+                    txt = pg.TextItem(f"#{int(truth_k.star_ids[i])} ({mag:.1f}m / {truth_k.snr_peak_approx[i]:.1f})", color=color, anchor=(0.0, 1.0))
                     txt.setPos(float(truth_k.xy_true_px[i, 0]) + 4.0, float(truth_k.xy_true_px[i, 1]) - 4.0)
                     self.plot_item.addItem(txt)
                     self._text_items.append(txt)
@@ -516,6 +632,7 @@ class StarSimMainWindow(QMainWindow):
         self._populate_star_table(truth_k)
 
     def _populate_star_table(self, truth_k) -> None:
+        self.star_table.setHorizontalHeaderItem(4, QTableWidgetItem("旧 L2 SNR" if truth_k.snr_matched_approx is None else "峰值 SNR"))
         n = int(truth_k.star_ids.shape[0])
         self.star_table.setRowCount(n)
         for i in range(n):
@@ -524,7 +641,8 @@ class StarSimMainWindow(QMainWindow):
                 f"{truth_k.mags[i]:.2f}",
                 f"{truth_k.xy_true_px[i, 0]:.2f}",
                 f"{truth_k.xy_true_px[i, 1]:.2f}",
-                f"{truth_k.snr_peak_approx[i]:.1f}",
+                f"{truth_k.snr_peak_approx[i]:.2f}",
+                "—" if truth_k.snr_matched_approx is None else f"{truth_k.snr_matched_approx[i]:.2f}",
             )
             for col, val in enumerate(vals):
                 self.star_table.setItem(i, col, QTableWidgetItem(val))

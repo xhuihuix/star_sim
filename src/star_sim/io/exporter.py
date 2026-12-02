@@ -6,6 +6,7 @@ from datetime import datetime, timezone
 import json
 from pathlib import Path
 import numpy as np
+from star_sim.sim.motion import attitude_to_radec
 from star_sim.core.types import (
     AnomalySpec,
     CameraModel,
@@ -13,6 +14,9 @@ from star_sim.core.types import (
     SimConfig,
     SimulatedScene,
 )
+
+
+CURRENT_SNR_DEFINITION = "isolated_noiseless_subpixel_peak_and_psf_l2_over_sigma0"
 
 
 def _write_uint16_tiff(path: Path, image: np.ndarray) -> None:
@@ -58,6 +62,7 @@ def export_scene(scene: SimulatedScene, output_dir: str | Path) -> Path:
             }
         )
 
+    ra, dec, roll = attitude_to_radec(scene.R_true[0])
     metadata = {
         "schema_version": "1.0",
         "generator": {
@@ -65,6 +70,10 @@ def export_scene(scene: SimulatedScene, output_dir: str | Path) -> Path:
             "seed": int(scene.seed),
             "created_at": datetime.now(timezone.utc).isoformat(),
             "sim_config": scene.config.to_dict(),
+            "initial_attitude_actual_deg": {"ra": ra, "dec": dec, "roll": roll},
+            "snr_definition": CURRENT_SNR_DEFINITION
+            if all(s.snr_matched_approx is not None for s in scene.stars_per_frame)
+            else "legacy_l2_labeled_peak",
         },
         "inputs": {
             "camera": scene.camera.to_dict(),
@@ -105,7 +114,11 @@ def load_scene(scene_dir: str | Path) -> SimulatedScene:
 
     R_true = np.array(gt["R_true"], dtype=np.float64)
     omega = np.array(gt["omega_cam_rad_s"], dtype=np.float64)
-    stars_per_frame = [FrameStarTruth.from_records(recs) for recs in gt["stars_per_frame"]]
+    current_snr = gen.get("snr_definition") == CURRENT_SNR_DEFINITION
+    stars_per_frame = [
+        FrameStarTruth.from_records(recs, empty_has_matched=current_snr)
+        for recs in gt["stars_per_frame"]
+    ]
     anomalies = [AnomalySpec.from_dict(a) for a in gt.get("anomalies", [])]
 
     return SimulatedScene(

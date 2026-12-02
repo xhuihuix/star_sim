@@ -55,3 +55,26 @@ star-sim-batch --catalog path/to/hip_vmag7.5.mat --num-scenes 10 --output output
 ```bash
 python -m pytest -q
 ```
+
+## 少星对比场景
+
+受控模式按整段轨迹选择持续可见的恒星，每颗星的渲染通量跨帧固定。命令行指定的 SNR 以像素居中的孤立星为基准，逐帧实际峰值会随亚像素位置变化。天然少星天区、HIP 星号和搜索复现步骤见 [少星实验记录](records/2026-12-02_sparse_photometry.md)。
+
+```powershell
+python scripts/run_batch_sim.py --catalog "path/to/hip.mat" --num-scenes 1 --base-seed 18477 --mag-limit 7.5 --flux-mag0 4614.072919872823 --output outputs/natural2
+python scripts/run_batch_sim.py --catalog "path/to/hip.mat" --num-scenes 1 --base-seed 18477 --mag-limit 7.5 --photometry-mode controlled --bright-count 2 --bright-peak-snr 12 --weak-peak-snr-min 0.5 --weak-peak-snr-max 1.5 --output outputs/controlled2
+```
+
+## 手动初始姿态与默认光度
+
+新版默认 `flux_mag0_dn=4000`，PSF σ=0.70 px、背景噪声 σ0=20 DN 时，0 等星理想居中匹配滤波 SNR=74.83。其他默认参数不变；需要旧光度时显式设置 `--flux-mag0 150000`。受控光度模式仍使用亮/弱星峰值 SNR 参数，与 0 等星通量无关。
+
+在 GUI 的「初始姿态 / 光轴指向」中选择随机或手动模式；手动输入光轴赤经、赤纬及初始滚转角（均为度）。Roll=0 时天北向上、赤经增大向左，正角表示星图顺时针旋转。生成或载入场景后可点击「采用预览首帧姿态」将该姿态复制到手动参数，右侧显示当前帧真实指向。Seed 在手动模式仍控制噪声和抖动，但不改变初始指向。注意随机与手动模式消费的随机数不同，切换模式不保证噪声逐像素一致。
+
+推荐使用真实 HIP 星表、512×384、焦距1400 px、极限星等7.5、4000 DN 的两亮星场景：
+
+```powershell
+python scripts/run_batch_sim.py --catalog "path/to/hip.mat" --num-scenes 1 --base-seed 18477 --attitude-deg 194.208728 -24.547475 -67.066701 --mag-limit 7.5 --output outputs/manual_sparse2
+```
+
+GUI 中「0 等星匹配 SNR」为实时估计；可点击「按当前 PSF / 噪声设为 SNR 75」重算通量。旧场景中已记录的实际通量与姿态矩阵不会被修改。进一步说明见 `records/2026-12-03_manual_attitude.md`。

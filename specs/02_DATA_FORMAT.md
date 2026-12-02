@@ -71,7 +71,8 @@ scene_0001/
           "mag": 4.21,
           "flux_dn": 3102.5,
           "xy_true_px": [128.42, 210.17],
-          "snr_peak_approx": 38.4
+          "snr_peak_approx": 38.4,
+          "snr_matched_approx": 55.6
         }
       ]
     ],
@@ -90,3 +91,13 @@ scene_0001/
   }
 }
 ```
+
+### SNR 字段修订（兼容旧结构）
+
+新导出 `generator.snr_definition` 为 `isolated_noiseless_subpixel_peak_and_psf_l2_over_sigma0`：`snr_peak_approx` 是单个星源实际亚像素位置的无噪声峰值除以 sigma0（不含邻星、噪声、背景或量化）；新增可选 `snr_matched_approx` 为传感器范围内的 PSF L2 匹配滤波 SNR。旧文件的 `snr_peak_approx` 实际为居中模板 L2 SNR，不能直接与新版峰值比较；旧文件读取仍支持，缺少新字段时 GUI 标记旧 L2 SNR。原 schema_version 与 StarID 读取所需键不变。`generator.sim_config` 记录光度模式及受控参数。
+
+### 姿态配置（向后兼容）
+
+`generator.sim_config` 新增 `attitude_mode`、`ra_deg`、`dec_deg`、`roll_deg`。`generator.initial_attitude_actual_deg` 记录由实际首帧 `ground_truth.R_true[0]` 反算的 `ra`、`dec`、`roll`（度），包括随机和显式 R0 情况；这些仅用于复现/评测，不是识别算法可用输入。旧场景没有新字段时仍按旧矩阵读取，缺失姿态配置默认 random；原有已记录通量保持不变，完全缺失通量字段时使用新默认 4000。schema_version 保持 1.0。
+
+星表模式允许 `sigma0_dn=0` 生成无噪声图像。此时两种 SNR 均无有限定义，在 JSON 中记录为 `null`，读取后为浮点 NaN。受控模式要求噪声标准差大于零。

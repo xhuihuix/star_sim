@@ -15,12 +15,12 @@ from star_sim.core.types import (
     SimulatedScene,
     StarCatalog,
 )
-from .motion import integrate_attitude, random_attitude
+from .motion import attitude_from_radec, integrate_attitude, random_attitude
 
 
 def _add_local_patch(
     image: np.ndarray, patch: np.ndarray, cx: int, cy: int, radius: int
-) -> None:
+) -> np.ndarray:
     """将 (2r+1, 2r+1) 局部图块叠加到图像 (H, W) 上，自动处理边界裁剪。"""
     H, W = image.shape
     r0 = max(0, cy - radius)
@@ -28,20 +28,22 @@ def _add_local_patch(
     c0 = max(0, cx - radius)
     c1 = min(W, cx + radius + 1)
     if r0 >= r1 or c0 >= c1:
-        return
+        return patch[:0, :0]
     pr0 = r0 - (cy - radius)
     pc0 = c0 - (cx - radius)
-    image[r0:r1, c0:c1] += patch[pr0 : pr0 + (r1 - r0), pc0 : pc0 + (c1 - c0)]
+    visible_patch = patch[pr0 : pr0 + (r1 - r0), pc0 : pc0 + (c1 - c0)]
+    image[r0:r1, c0:c1] += visible_patch
+    return visible_patch
 
 
 def _add_psf_star(
     image: np.ndarray, x0: float, y0: float, flux_dn: float, sigma_px: float, radius: int = 12
-) -> None:
+) -> np.ndarray:
     """在亚像素位置 (x0, y0) 叠加二维高斯像素积分星点。"""
     cx = int(np.rint(x0))
     cy = int(np.rint(y0))
     patch = flux_dn * pixel_integrated_psf_2d(cx - x0, cy - y0, sigma_px, radius)
-    _add_local_patch(image, patch, cx, cy, radius)
+    return _add_local_patch(image, patch, cx, cy, radius)
 
 
 def _add_streak(image: np.ndarray, xy: np.ndarray, anom: AnomalySpec, sigma0_dn: float) -> None:
@@ -75,6 +77,60 @@ def _make_base_background(
     return bg + fpn_map if fpn_map is not None else bg
 
 
+def _inside_image(xy, camera, margin):
+    """Positive margin excludes edge stars; a negative margin includes PSF wings."""
+    x, y = xy.T
+    return (
+        (x >= margin)
+        & (x <= camera.width - 1 - margin)
+        & (y >= margin)
+        & (y <= camera.height - 1 - margin)
+    )
+
+
+_RENDER_MARGIN = -15.0
+
+
+def _controlled_flux(mags, ids, dirs, camera, cfg, attitudes, psf_sigma):
+    """Choose persistent, separated bright catalog stars; fix flux across all frames.
+
+    All remaining catalog stars (including stars entering the FOV) get weak flux.
+    The weak band uses catalog magnitude order, not per-frame random amplitudes.
+    """
+    persistent = np.ones(len(mags), dtype=bool)
+    seen = np.zeros(len(mags), dtype=bool)
+    xy0 = None
+    for R in attitudes:
+        xy, vis, front = project_unit_rays(dirs @ R.T, camera)
+        if xy0 is None:
+            xy0 = xy
+        persistent &= vis & _inside_image(xy, camera, 16)
+        seen |= front & _inside_image(xy, camera, _RENDER_MARGIN)
+    selected = []
+    for i in np.lexsort((ids, mags)):
+        if persistent[i] and all(
+            np.linalg.norm(xy0[i] - xy0[j]) >= 32 for j in selected
+        ):
+            selected.append(i)
+            if len(selected) == cfg.bright_count:
+                break
+    if len(selected) != cfg.bright_count:
+        raise ValueError(
+            f"only {len(selected)} separated persistent stars; change seed/FOV or bright_count"
+        )
+    weak = seen
+    weak[selected] = False
+    if np.any(weak):
+        lo, hi = np.min(mags[weak]), np.max(mags[weak])
+        frac = np.clip((mags - lo) / max(hi - lo, 1e-12), 0, 1)
+    else:
+        frac = np.ones(len(mags))
+    z = cfg.weak_peak_snr_max - frac * (cfg.weak_peak_snr_max - cfg.weak_peak_snr_min)
+    z[selected] = cfg.bright_peak_snr
+    peak = pixel_integrated_psf_2d(0, 0, psf_sigma, 12).max()
+    return z * cfg.sigma0_dn / peak
+
+
 def simulate_starfield(
     catalog: StarCatalog,
     camera: CameraModel,
@@ -91,7 +147,12 @@ def simulate_starfield(
     rng = np.random.default_rng(seed)
 
     times_s = np.arange(scfg.frames, dtype=np.float64) * scfg.frame_interval_s
-    R_init = random_attitude(rng) if R0 is None else np.asarray(R0, dtype=np.float64)
+    if R0 is not None:
+        R_init = np.asarray(R0, dtype=np.float64)
+    elif scfg.attitude_mode == "manual":
+        R_init = attitude_from_radec(scfg.ra_deg, scfg.dec_deg, scfg.roll_deg)
+    else:
+        R_init = random_attitude(rng)
 
     if omega_cam_rad_s is not None:
         omega = np.asarray(omega_cam_rad_s, dtype=np.float64)
@@ -123,7 +184,10 @@ def simulate_starfield(
     cand_ids = catalog.ids[cat_mask]
     cand_mags = catalog.mags[cat_mask]
     cand_dirs = catalog.dirs_icrf[cat_mask]
-    cand_flux = scfg.flux_mag0_dn * (10.0 ** (-0.4 * cand_mags))
+    if scfg.photometry_mode == "controlled":
+        cand_flux = _controlled_flux(cand_mags, cand_ids, cand_dirs, camera, scfg, R_true, psf_sigma)
+    else:
+        cand_flux = scfg.flux_mag0_dn * (10.0 ** (-0.4 * cand_mags))
 
     anom_list = list(anomalies) if anomalies is not None else []
     anom_dirs: list[np.ndarray | None] = []
@@ -134,7 +198,7 @@ def simulate_starfield(
         else:
             anom_dirs.append(None)
 
-    pad = 15.0
+    noise_scale = scfg.sigma0_dn or np.nan
     images_f64 = np.empty((K, H, W), dtype=np.float64)
     stars_per_frame: list[FrameStarTruth] = []
 
@@ -142,15 +206,14 @@ def simulate_starfield(
         img = base_bg + rng.normal(0.0, scfg.sigma0_dn, size=(H, W))
         xy_k, on_sensor_k, in_front_k = project_unit_rays(cand_dirs @ R_true[k].T, camera)
 
-        in_pad = (
-            in_front_k
-            & (xy_k[:, 0] >= -pad)
-            & (xy_k[:, 0] <= W - 1.0 + pad)
-            & (xy_k[:, 1] >= -pad)
-            & (xy_k[:, 1] <= H - 1.0 + pad)
-        )
+        in_pad = in_front_k & _inside_image(xy_k, camera, _RENDER_MARGIN)
+        peak_dn = []
+        matched_dn = []
         for j in np.flatnonzero(in_pad):
-            _add_psf_star(img, float(xy_k[j, 0]), float(xy_k[j, 1]), float(cand_flux[j]), psf_sigma)
+            signal = _add_psf_star(img, float(xy_k[j, 0]), float(xy_k[j, 1]), float(cand_flux[j]), psf_sigma)
+            if on_sensor_k[j]:
+                peak_dn.append(signal.max())
+                matched_dn.append(np.linalg.norm(signal))
 
         for a, d_icrf in zip(anom_list, anom_dirs):
             if a.kind == "star":
@@ -180,14 +243,14 @@ def simulate_starfield(
 
         images_f64[k] = img
         idx_vis = np.flatnonzero(on_sensor_k)
-        snr_approx = (cand_flux[idx_vis] * psf_norm_ref) / max(scfg.sigma0_dn, 1e-12)
         stars_per_frame.append(
             FrameStarTruth(
                 star_ids=cand_ids[idx_vis],
                 mags=cand_mags[idx_vis],
                 flux_dn=cand_flux[idx_vis],
                 xy_true_px=xy_k[idx_vis],
-                snr_peak_approx=snr_approx,
+                snr_peak_approx=np.asarray(peak_dn) / noise_scale,
+                snr_matched_approx=np.asarray(matched_dn) / noise_scale,
             )
         )
 

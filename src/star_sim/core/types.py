@@ -151,12 +151,61 @@ class SimConfig:
     zero_motion: bool = False
 
     mag_limit: float = 6.5
-    flux_mag0_dn: float = 1.5e5
+    flux_mag0_dn: float = 4000.0
     background_dn: float = 1200.0
     gradient_dn_per_px: tuple[float, float] = (0.05, 0.08)
     sigma0_dn: float = 20.0
     jitter_sigma_px: float = 0.0
     quantize_uint16: bool = True
+    # Controlled benchmark only: targets are centered, noiseless peak / sigma0.
+    photometry_mode: str = "catalog"
+    bright_count: int = 2
+    bright_peak_snr: float = 12.0
+    weak_peak_snr_min: float = 0.5
+    weak_peak_snr_max: float = 1.5
+
+    # Initial pointing, degrees, in the catalog inertial frame.
+    attitude_mode: str = "random"
+    ra_deg: float = 0.0
+    dec_deg: float = 0.0
+    roll_deg: float = 0.0
+
+    def __post_init__(self) -> None:
+        if self.frames < 1:
+            raise ValueError("frames must be positive")
+        if not np.isfinite(self.sigma0_dn) or self.sigma0_dn < 0:
+            raise ValueError("sigma0_dn must be finite and nonnegative")
+        if self.attitude_mode not in ("random", "manual"):
+            raise ValueError("attitude_mode must be random or manual")
+        if (
+            not np.all(np.isfinite([self.ra_deg, self.dec_deg, self.roll_deg]))
+            or not -90 <= self.dec_deg <= 90
+        ):
+            raise ValueError("require finite RA/Dec/roll and -90 <= Dec <= 90 degrees")
+        if self.photometry_mode not in ("catalog", "controlled"):
+            raise ValueError("photometry_mode must be catalog or controlled")
+        if self.photometry_mode == "controlled":
+            if (
+                not isinstance(self.bright_count, (int, np.integer))
+                or self.bright_count < 1
+            ):
+                raise ValueError("bright_count must be a positive integer")
+            values = [
+                self.sigma0_dn,
+                self.bright_peak_snr,
+                self.weak_peak_snr_min,
+                self.weak_peak_snr_max,
+            ]
+            if not np.all(np.isfinite(values)) or not (
+                self.sigma0_dn > 0
+                and 0
+                <= self.weak_peak_snr_min
+                <= self.weak_peak_snr_max
+                < self.bright_peak_snr
+            ):
+                raise ValueError(
+                    "require sigma0 > 0 and 0 <= weak min <= weak max < bright SNR"
+                )
 
     def to_dict(self) -> dict:
         return {
@@ -175,6 +224,15 @@ class SimConfig:
             "sigma0_dn": float(self.sigma0_dn),
             "jitter_sigma_px": float(self.jitter_sigma_px),
             "quantize_uint16": bool(self.quantize_uint16),
+            "attitude_mode": self.attitude_mode,
+            "ra_deg": float(self.ra_deg),
+            "dec_deg": float(self.dec_deg),
+            "roll_deg": float(self.roll_deg),
+            "photometry_mode": self.photometry_mode,
+            "bright_count": int(self.bright_count),
+            "bright_peak_snr": float(self.bright_peak_snr),
+            "weak_peak_snr_min": float(self.weak_peak_snr_min),
+            "weak_peak_snr_max": float(self.weak_peak_snr_max),
         }
 
     @classmethod
@@ -183,10 +241,14 @@ class SimConfig:
         return cls(
             frames=int(data.get("frames", 10)),
             frame_interval_s=float(data.get("frame_interval_s", 0.4)),
-            omega_cam_deg_s=(float(raw_omega[0]), float(raw_omega[1]), float(raw_omega[2])),
+            omega_cam_deg_s=(
+                float(raw_omega[0]),
+                float(raw_omega[1]),
+                float(raw_omega[2]),
+            ),
             zero_motion=bool(data.get("zero_motion", False)),
             mag_limit=float(data.get("mag_limit", 6.5)),
-            flux_mag0_dn=float(data.get("flux_mag0_dn", 1.5e5)),
+            flux_mag0_dn=float(data.get("flux_mag0_dn", 4000.0)),
             background_dn=float(data.get("background_dn", 1200.0)),
             gradient_dn_per_px=(
                 float(data.get("gradient_dn_per_px", (0.05, 0.08))[0]),
@@ -195,6 +257,15 @@ class SimConfig:
             sigma0_dn=float(data.get("sigma0_dn", 20.0)),
             jitter_sigma_px=float(data.get("jitter_sigma_px", 0.0)),
             quantize_uint16=bool(data.get("quantize_uint16", True)),
+            attitude_mode=str(data.get("attitude_mode", "random")),
+            ra_deg=float(data.get("ra_deg", 0.0)),
+            dec_deg=float(data.get("dec_deg", 0.0)),
+            roll_deg=float(data.get("roll_deg", 0.0)),
+            photometry_mode=str(data.get("photometry_mode", "catalog")),
+            bright_count=int(data.get("bright_count", 2)),
+            bright_peak_snr=float(data.get("bright_peak_snr", 12.0)),
+            weak_peak_snr_min=float(data.get("weak_peak_snr_min", 0.5)),
+            weak_peak_snr_max=float(data.get("weak_peak_snr_max", 1.5)),
         )
 
 
@@ -202,11 +273,12 @@ class SimConfig:
 class FrameStarTruth:
     """单帧视场内的真值恒星记录（用于 JSON 导出与 GUI 叠加检查）。"""
 
-    star_ids: np.ndarray        # (M_k,) int64
-    mags: np.ndarray            # (M_k,) float64
-    flux_dn: np.ndarray         # (M_k,) float64
-    xy_true_px: np.ndarray      # (M_k, 2) float64
-    snr_peak_approx: np.ndarray # (M_k,) float64
+    star_ids: np.ndarray  # (M_k,) int64
+    mags: np.ndarray  # (M_k,) float64
+    flux_dn: np.ndarray  # (M_k,) float64
+    xy_true_px: np.ndarray  # (M_k, 2) float64
+    snr_peak_approx: np.ndarray  # (M_k,) noiseless peak / background sigma
+    snr_matched_approx: np.ndarray | None = None  # PSF L2 SNR, optional for old files
 
     def to_records(self) -> list[dict]:
         records = []
@@ -216,14 +288,27 @@ class FrameStarTruth:
                     "star_id": int(self.star_ids[i]),
                     "mag": round(float(self.mags[i]), 4),
                     "flux_dn": round(float(self.flux_dn[i]), 3),
-                    "xy_true_px": [round(float(self.xy_true_px[i, 0]), 4), round(float(self.xy_true_px[i, 1]), 4)],
-                    "snr_peak_approx": round(float(self.snr_peak_approx[i]), 3),
+                    "xy_true_px": [
+                        round(float(self.xy_true_px[i, 0]), 4),
+                        round(float(self.xy_true_px[i, 1]), 4),
+                    ],
+                    "snr_peak_approx": round(float(self.snr_peak_approx[i]), 3)
+                    if np.isfinite(self.snr_peak_approx[i])
+                    else None,
                 }
             )
+            if self.snr_matched_approx is not None:
+                records[-1]["snr_matched_approx"] = (
+                    round(float(self.snr_matched_approx[i]), 3)
+                    if np.isfinite(self.snr_matched_approx[i])
+                    else None
+                )
         return records
 
     @classmethod
-    def from_records(cls, records: list[dict]) -> "FrameStarTruth":
+    def from_records(
+        cls, records: list[dict], *, empty_has_matched: bool = False
+    ) -> "FrameStarTruth":
         if not records:
             return cls(
                 star_ids=np.empty(0, dtype=np.int64),
@@ -231,13 +316,21 @@ class FrameStarTruth:
                 flux_dn=np.empty(0, dtype=np.float64),
                 xy_true_px=np.empty((0, 2), dtype=np.float64),
                 snr_peak_approx=np.empty(0, dtype=np.float64),
+                snr_matched_approx=np.empty(0) if empty_has_matched else None,
             )
         return cls(
             star_ids=np.array([r["star_id"] for r in records], dtype=np.int64),
             mags=np.array([r["mag"] for r in records], dtype=np.float64),
             flux_dn=np.array([r["flux_dn"] for r in records], dtype=np.float64),
             xy_true_px=np.array([r["xy_true_px"] for r in records], dtype=np.float64),
-            snr_peak_approx=np.array([r["snr_peak_approx"] for r in records], dtype=np.float64),
+            snr_peak_approx=np.array(
+                [r["snr_peak_approx"] for r in records], dtype=np.float64
+            ),
+            snr_matched_approx=np.array(
+                [r["snr_matched_approx"] for r in records], dtype=np.float64
+            )
+            if all("snr_matched_approx" in r for r in records)
+            else None,
         )
 
 

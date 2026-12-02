@@ -6,3 +6,6 @@ __pycache__/
 build/
 dist/
 /outputs/
+
+/output_data/
+/假SNR注入/
