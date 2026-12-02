@@ -42,11 +42,13 @@ python scripts/launch_gui.py
 
 ```bash
 # 使用内置合成星表快速生成 3 组场景用于验证
-python scripts/run_batch_sim.py --synthetic-stars 2500 --num-scenes 3 --output outputs/demo_dataset
+star-sim-batch --synthetic-stars 2500 --num-scenes 3 --output outputs/demo_dataset
 
 # 使用真实 HIP .mat 星表生成
-python scripts/run_batch_sim.py --catalog path/to/hip_vmag7.5.mat --num-scenes 10 --output outputs/hip_dataset
+star-sim-batch --catalog path/to/hip_vmag7.5.mat --num-scenes 10 --output outputs/hip_dataset
 ```
+
+也可在源码目录中使用 `python scripts/run_batch_sim.py`，参数相同。
 
 ### 4. 运行单元测试
 
