@@ -1,0 +1,32 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "star-sim"
+version = "0.1.0"
+description = "Standalone multi-frame starfield simulator with uint16 TIFF + JSON export and PySide6/pyqtgraph GUI."
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "numpy>=1.24",
+    "scipy>=1.10",
+    "tifffile>=2023.7",
+    "pillow>=10.0",
+]
+
+[project.optional-dependencies]
+gui = [
+    "PySide6>=6.6",
+    "pyqtgraph>=0.13",
+]
+dev = [
+    "pytest>=7.4",
+]
+
+[project.scripts]
+star-sim-batch = "star_sim.scripts_entry:batch_main"
+star-sim-gui = "star_sim.gui.app:launch_gui"
+
+[tool.setuptools.packages.find]
+where = ["src"]
