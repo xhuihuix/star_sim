@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
+import subprocess
 import tempfile
 
 import numpy as np
+import pytest
 
 from star_sim import (
     AnomalySpec,
@@ -17,6 +20,8 @@ from star_sim import (
     load_scene,
     simulate_starfield,
 )
+
+from star_sim.io.exporter import replace_scene_directory
 
 
 def test_export_and_load_roundtrip() -> None:
@@ -45,3 +50,88 @@ def test_export_and_load_roundtrip() -> None:
         assert len(loaded.stars_per_frame) == 4
         assert len(loaded.anomalies) == 1
         assert loaded.anomalies[0].kind == "streak"
+
+
+@pytest.fixture
+def small_scene():
+    catalog = generate_synthetic_catalog(num_stars=20, seed=6)
+    camera = CameraModel.pinhole(width=16, height=16)
+    return simulate_starfield(catalog, camera, cfg=SimConfig(frames=1), seed=7)
+
+
+def test_replacement_preserves_other_files(tmp_path, small_scene):
+    target = export_scene(small_scene, tmp_path / "scene")
+    unrelated = target / "notes.txt"
+    unrelated.write_text("keep", encoding="utf-8")
+
+    with pytest.raises(FileExistsError):
+        replace_scene_directory(small_scene, target, overwrite=True)
+
+    assert unrelated.read_text(encoding="utf-8") == "keep"
+    assert sorted(tmp_path.iterdir()) == [target]
+
+
+def test_replacement_removes_old_frames(tmp_path, small_scene):
+    target = export_scene(small_scene, tmp_path / "scene")
+    stale = target / "frames" / "frame_0001.tiff"
+    stale.write_bytes((target / "frames" / "frame_0000.tiff").read_bytes())
+    small_scene.seed = 99
+
+    assert replace_scene_directory(small_scene, target, overwrite=True) == target
+
+    assert not stale.exists()
+    assert load_scene(target).seed == 99
+    assert sorted(tmp_path.iterdir()) == [target]
+
+
+@pytest.mark.parametrize("restore_fails", [False, True])
+def test_failed_publication_preserves_original_scene(tmp_path, monkeypatch, small_scene, restore_fails):
+    target = export_scene(small_scene, tmp_path / "scene")
+    original_seed = small_scene.seed
+    small_scene.seed = 99
+    rename = Path.rename
+
+    def fail_rename(source, destination):
+        if destination == target:
+            if source.name == "scene":
+                raise PermissionError("publish blocked")
+            if restore_fails and source.name == "backup":
+                raise PermissionError("restore blocked")
+        return rename(source, destination)
+
+    monkeypatch.setattr(Path, "rename", fail_rename)
+    if restore_fails:
+        with pytest.raises(RuntimeError, match="publish blocked") as error:
+            replace_scene_directory(small_scene, target, overwrite=True)
+        backup, = tmp_path.glob(".star-sim-*/backup")
+        assert str(backup) in str(error.value)
+        assert load_scene(backup).seed == original_seed
+    else:
+        with pytest.raises(PermissionError, match="publish blocked"):
+            replace_scene_directory(small_scene, target, overwrite=True)
+        assert load_scene(target).seed == original_seed
+        assert sorted(tmp_path.iterdir()) == [target]
+
+
+def test_replacement_refuses_directory_links(tmp_path, small_scene):
+    original = export_scene(small_scene, tmp_path / "original")
+    target = tmp_path / "alias"
+    if os.name == "nt":
+        subprocess.run(
+            ["cmd.exe", "/d", "/c", "mklink", "/J", str(target), str(original)],
+            check=True,
+            capture_output=True,
+        )
+    else:
+        target.symlink_to(original, target_is_directory=True)
+    try:
+        small_scene.seed = 99
+        with pytest.raises(FileExistsError):
+            replace_scene_directory(small_scene, target, overwrite=True)
+        assert load_scene(original).seed == 7
+        assert target.is_dir()
+    finally:
+        if os.name == "nt":
+            target.rmdir()
+        else:
+            target.unlink()

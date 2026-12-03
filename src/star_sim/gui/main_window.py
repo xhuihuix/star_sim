@@ -3,13 +3,16 @@
 from __future__ import annotations
 
 from pathlib import Path
+
 import numpy as np
 import pyqtgraph as pg
-from PySide6.QtCore import Qt, QThread, QTimer
+from PySide6.QtCore import Qt, QThread, QTimer, QUrl
+from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (
     QAbstractSpinBox,
     QCheckBox,
     QComboBox,
+    QDialog,
     QDoubleSpinBox,
     QFileDialog,
     QFormLayout,
@@ -32,9 +35,10 @@ from PySide6.QtWidgets import (
 
 from star_sim.core.catalog import generate_synthetic_catalog, load_mat_catalog
 from star_sim.core.types import AnomalySpec, CameraModel, SimConfig, SimulatedScene, StarCatalog
-from star_sim.io.exporter import export_scene, load_scene
+from star_sim.io.exporter import load_scene, replace_scene_directory
 from star_sim.core.psf import centered_psf_norm
 from star_sim.sim.motion import attitude_to_radec
+from .save_dialog import SaveSceneDialog
 from .workers import SimulationWorker
 
 
@@ -231,7 +235,7 @@ class StarSimMainWindow(QMainWindow):
         self.btn_generate.setMinimumHeight(36)
         self.btn_generate.clicked.connect(self._on_generate_preview)
 
-        self.btn_save = QPushButton("保存场景 (uint16 TIFF + JSON)")
+        self.btn_save = QPushButton("保存场景... (uint16 TIFF + JSON)")
         self.btn_save.setMinimumHeight(36)
         self.btn_save.setEnabled(False)
         self.btn_save.clicked.connect(self._on_save_scene)
@@ -666,15 +670,29 @@ class StarSimMainWindow(QMainWindow):
             self.statusBar().showMessage(f"x={pt.x():.2f}, y={pt.y():.2f} | 像素[{iy}, {ix}] DN={int(img[iy, ix])}")
 
     def _on_save_scene(self) -> None:
-        if self._scene is None:
+        scene = self._scene
+        if scene is None:
             return
-        out_dir = QFileDialog.getExistingDirectory(self, "选择场景保存目录（将在其中写入 frames/ 与 metadata.json）")
-        if not out_dir:
+        dialog = SaveSceneDialog(self, scene=scene)
+        if dialog.exec() != QDialog.DialogCode.Accepted:
             return
         try:
-            saved = export_scene(self._scene, out_dir)
+            saved = replace_scene_directory(
+                scene,
+                dialog.target_dir,
+                overwrite=dialog.overwrite_existing,
+            )
             self.statusBar().showMessage(f"已保存场景至: {saved}")
-            QMessageBox.information(self, "保存成功", f"场景已导出到:\n{saved}")
+            box = QMessageBox(self)
+            box.setWindowTitle("保存成功")
+            box.setIcon(QMessageBox.Icon.Information)
+            box.setText("场景已导出到：")
+            box.setInformativeText(str(saved))
+            btn_open = box.addButton("打开文件夹", QMessageBox.ButtonRole.ActionRole)
+            box.addButton("确定", QMessageBox.ButtonRole.AcceptRole)
+            box.exec()
+            if box.clickedButton() is btn_open:
+                QDesktopServices.openUrl(QUrl.fromLocalFile(str(saved)))
         except Exception as exc:
             QMessageBox.critical(self, "保存失败", str(exc))
 
