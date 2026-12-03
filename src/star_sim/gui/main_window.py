@@ -641,7 +641,7 @@ class StarSimMainWindow(QMainWindow):
             self.chk_show_tracks,
             self.chk_show_anomalies,
         ):
-            w.toggled.connect(self._render_current_frame)
+            w.toggled.connect(self._render_overlays)
             overlay_bar.addWidget(w)
         overlay_bar.addStretch(1)
         overlay_bar.addWidget(btn_reset_view)
@@ -1355,6 +1355,14 @@ class StarSimMainWindow(QMainWindow):
             f"三轴角速度: ({w_deg[0]:.3f}, {w_deg[1]:.3f}, {w_deg[2]:.3f}) deg/s"
         )
 
+        self._render_overlays()
+        self.star_table.set_truth(truth_k, frame_index=k)
+
+    def _render_overlays(self) -> None:
+        if self._scene is None:
+            return
+        k = self._current_frame
+        truth_k = self._scene.stars_per_frame[k]
         self._clear_text_items()
         if self.chk_show_stars.isChecked() and truth_k.star_ids.shape[0] > 0:
             spots = []
@@ -1399,7 +1407,8 @@ class StarSimMainWindow(QMainWindow):
         else:
             self.anom_scatter.clear()
 
-        self.star_table.set_truth(truth_k, frame_index=k)
+        # Clearing a scatter or curve can leave pixels at its old location.
+        self._preview_viewport.update()
 
     def _highlight_star(self, row: int) -> tuple[float, float] | None:
         if self._scene is None:
