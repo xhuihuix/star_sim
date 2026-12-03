@@ -39,3 +39,12 @@
 - 新增 `_preview_dirty` 与预览状态标签：参数变化、星表加载/重置、异常添加/清空会标记过期；`_set_scene()` 成功后清除；右侧显示开关不触发过期。保存过期预览前弹出确认框，默认选择“否”。
 - 将 `_build_ui` 拆分为 `_build_left_panel`、`_build_center_panel`、`_build_right_panel`、`_build_action_bar`、`_add_tab` 及各参数组构建 helper；保留测试依赖的属性名与保存对话框/数据契约不变。
 - 新增 `tests/test_gui_layout.py`，覆盖 Tab 分组、固定操作栏、tooltip、dirty 状态、渲染期间按钮禁用与 `_set_scene` 清除逻辑；全量测试 49 项通过。
+
+### 2026-12-03 GUI 参数持久化与预设
+
+- 新增 `gui/param_store.py`：`ParameterSnapshot` 统一承载相机、`SimConfig`、seed、异常列表与星表路径，提供 dict/JSON 往返和 `save_preset/load_preset`；预设文件采用 UTF-8、缩进 2 空格，并自动补 `.json`，写入使用临时文件替换避免半写文件。
+- 主窗口「参数」菜单新增保存/加载预设、恢复默认参数和启动行为（每次询问 / 上次参数 / 默认参数）。应用快照会同步全部参数控件、异常列表与星表，并复用现有 dirty 提示标记预览过期；星表缺失时回退到内置合成星表。后台渲染期间同时禁用参数菜单，避免渲染中加载预设。
+- 注入式 `QSettings("StarSim","StarSim")` 保存窗口几何、分割条、当前 Tab、上次参数、上次星表路径与预设目录。`app.py` 在窗口显示后调用 `apply_startup_parameters()`，支持询问/自动恢复/保持默认。
+- 默认构造不传 `QSettings` 时不读写真实用户设置，现有测试与保存对话框/数据格式保持不变。
+- 新增 `gui/paths.py` 统一源码工程根目录、默认 `outputs/` 与 `presets/` 路径，保存对话框与预设目录不再各自重复探测。
+- 新增 `tests/test_gui_param_store.py`，覆盖预设往返、缺失字段、控件映射、预览过期、默认恢复、星表加载与回退、QSettings 往返和三种启动模式；全量 61 项测试通过。

@@ -55,3 +55,13 @@
 - **保存后动作**：状态栏显示完整路径，成功弹窗提供“打开文件夹”。
 
 数据契约不变：每个场景仍是独立的 `scene_xxx/metadata.json + frames/*.tiff` 目录。
+
+### 参数持久化与预设
+
+- **参数快照**：`gui/param_store.py` 定义 `ParameterSnapshot`（相机、`SimConfig`、seed、异常列表、星表路径）以及 `to_dict/from_dict`、`save_preset/load_preset`。JSON 顶层为 `schema_version/name/created_at/camera/sim_config/seed/anomalies/catalog_path`，UTF-8、`ensure_ascii=False`、缩进 2 空格；预设写入使用临时文件替换，避免半写文件。
+- **星表路径语义**：`null` 表示预设未指定星表（保持当前星表）；`""` 表示内置合成星表；非空字符串为 `.mat` 路径。路径不存在时回退到合成星表：启动恢复用状态栏提示，手动加载预设弹窗提示。
+- **菜单**：「参数」菜单提供加载/保存参数预设、恢复默认参数，以及启动行为（每次询问 / 上次参数 / 默认参数）。预设默认目录为项目下 `presets/`，保存时自动创建，并通过 `QSettings` 记住 `presets/last_dir`。后台渲染期间参数菜单与参数 Tab 一同禁用，避免渲染中加载预设。
+- **默认参数**：512×384、焦距 1400 px、PSF σ=0.70、10 帧、Δt=0.4 s、ω=(0.10, -0.05, 0.01) deg/s、极限星等 6.5、0 等星通量 4000 DN、背景 1200 DN、σ0=20 DN、星表物理光度、随机姿态、seed 2026、无异常、内置合成星表。
+- **QSettings（`StarSim/StarSim`）键**：`ui/window_geometry`、`ui/splitter_sizes`、`ui/current_tab`、`params/last`、`catalog/last_path`、`presets/last_dir`、`startup/mode`。仅当主窗口显式注入 `QSettings` 时读写；测试中不传即不污染真实用户设置。
+- **启动流程**：`app.py` 创建窗口并 `show()` 后调用 `apply_startup_parameters()`。`last` 直接恢复上次快照；`default` 保持默认；`ask` 弹窗选择“继续上次参数/恢复默认参数”，可勾选“记住我的选择”写回 `startup/mode`。关闭弹窗不做修改。
+- 应用预设或恢复默认后，如果已有预览则标记“预览已过期”，复用现有 dirty 状态与保存前确认逻辑。

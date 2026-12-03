@@ -24,6 +24,8 @@ from PySide6.QtWidgets import (
 from star_sim.core.types import SimulatedScene
 from star_sim.io import SceneDestination, inspect_scene_destination
 
+from .paths import default_output_root
+
 
 _SETTINGS_ORG = "StarSim"
 _SETTINGS_APP = "StarSim"
@@ -38,15 +40,6 @@ _RESERVED_NAMES = {
     *(f"COM{i}" for i in range(1, 10)),
     *(f"LPT{i}" for i in range(1, 10)),
 }
-
-
-def default_output_root() -> Path:
-    """返回默认输出根目录：源码运行时为项目下的 ``outputs/``。"""
-    for start in (Path.cwd(), Path(__file__).resolve()):
-        for base in (start, *start.parents):
-            if (base / "pyproject.toml").is_file() and (base / "src" / "star_sim").is_dir():
-                return base / "outputs"
-    return Path.cwd() / "outputs"
 
 
 def make_default_scene_name(seed: int) -> str:

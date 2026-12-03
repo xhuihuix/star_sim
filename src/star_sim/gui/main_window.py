@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 import numpy as np
 import pyqtgraph as pg
-from PySide6.QtCore import Qt, QThread, QTimer, QUrl
-from PySide6.QtGui import QDesktopServices
+from PySide6.QtCore import QSettings, Qt, QThread, QTimer, QUrl
+from PySide6.QtGui import QAction, QActionGroup, QDesktopServices
 from PySide6.QtWidgets import (
     QAbstractSpinBox,
     QCheckBox,
@@ -39,6 +40,15 @@ from star_sim.core.types import AnomalySpec, CameraModel, SimConfig, SimulatedSc
 from star_sim.io import load_scene, replace_scene_directory
 from star_sim.core.psf import centered_psf_norm
 from star_sim.sim.motion import attitude_to_radec
+from .param_store import (
+    ParameterSnapshot,
+    default_parameter_snapshot,
+    load_preset,
+    save_preset,
+    snapshot_from_json,
+    snapshot_to_json,
+)
+from .paths import default_presets_dir
 from .save_dialog import SaveSceneDialog
 from .workers import SimulationWorker
 
@@ -46,13 +56,15 @@ from .workers import SimulationWorker
 class StarSimMainWindow(QMainWindow):
     """星图序列仿真与交互式检查主窗口。"""
 
-    def __init__(self) -> None:
+    def __init__(self, settings: QSettings | None = None) -> None:
         super().__init__()
+        self._settings = settings
         self.setWindowTitle("StarSim · 多帧星图仿真与预览")
         self.resize(1440, 880)
 
         self._catalog: StarCatalog = generate_synthetic_catalog(num_stars=4000, seed=0)
         self._catalog_source: str = "内置合成星表 (4000 颗)"
+        self._catalog_path: str = ""
         self._scene: SimulatedScene | None = None
         self._current_frame: int = 0
         self._anomalies: list[AnomalySpec] = []
@@ -60,12 +72,15 @@ class StarSimMainWindow(QMainWindow):
         self._worker: SimulationWorker | None = None
         self._text_items: list[pg.TextItem] = []
         self._preview_dirty: bool = False
+        self._pending_splitter_sizes: list[int] | None = None
 
         self._play_timer = QTimer(self)
         self._play_timer.setInterval(300)
         self._play_timer.timeout.connect(self._advance_frame)
 
         self._build_ui()
+        self._build_menus()
+        self._restore_ui_state()
         self._refresh_catalog_label()
         self._update_preview_state_label()
 
@@ -74,12 +89,105 @@ class StarSimMainWindow(QMainWindow):
     # ------------------------------------------------------------------
     def _build_ui(self) -> None:
         splitter = QSplitter(Qt.Orientation.Horizontal, self)
+        self._splitter = splitter
         self.setCentralWidget(splitter)
         splitter.addWidget(self._build_left_panel())
         splitter.addWidget(self._build_center_panel())
         splitter.addWidget(self._build_right_panel())
         splitter.setSizes([360, 760, 320])
         self.statusBar().showMessage("就绪：点击“生成预览”在内存中渲染星图序列")
+
+    def _build_menus(self) -> None:
+        menu = self.menuBar().addMenu("参数(&P)")
+        self.param_menu = menu
+        self.action_load_preset = menu.addAction("加载参数预设...")
+        self.action_load_preset.triggered.connect(self._on_load_preset)
+        self.action_save_preset = menu.addAction("保存参数预设...")
+        self.action_save_preset.triggered.connect(self._on_save_preset)
+        menu.addSeparator()
+        self.action_reset_default = menu.addAction("恢复默认参数")
+        self.action_reset_default.triggered.connect(self._on_reset_default_parameters)
+        menu.addSeparator()
+
+        startup_menu = menu.addMenu("启动行为")
+        group = QActionGroup(self)
+        group.setExclusive(True)
+        self._startup_actions: dict[str, QAction] = {}
+        for mode, label in (
+            ("ask", "每次询问"),
+            ("last", "上次参数"),
+            ("default", "默认参数"),
+        ):
+            action = startup_menu.addAction(label)
+            action.setCheckable(True)
+            action.triggered.connect(
+                lambda _checked=False, m=mode: self._set_startup_mode(m)
+            )
+            group.addAction(action)
+            self._startup_actions[mode] = action
+        self._sync_startup_actions()
+
+    def _current_startup_mode(self) -> str:
+        if self._settings is None:
+            return "ask"
+        mode = str(self._settings.value("startup/mode", "ask") or "ask")
+        return mode if mode in {"ask", "last", "default"} else "ask"
+
+    def _sync_startup_actions(self) -> None:
+        if not hasattr(self, "_startup_actions"):
+            return
+        mode = self._current_startup_mode()
+        for key, action in self._startup_actions.items():
+            action.setChecked(key == mode)
+
+    def _set_startup_mode(self, mode: str) -> None:
+        if mode not in {"ask", "last", "default"}:
+            raise ValueError(f"未知的启动行为: {mode}")
+        if self._settings is not None:
+            self._settings.setValue("startup/mode", mode)
+            self._settings.sync()
+        self._sync_startup_actions()
+
+    def _restore_ui_state(self) -> None:
+        if self._settings is None:
+            return
+        geometry = self._settings.value("ui/window_geometry")
+        if geometry is not None:
+            try:
+                self.restoreGeometry(geometry)
+            except (TypeError, ValueError):
+                pass
+        raw_sizes = self._settings.value("ui/splitter_sizes")
+        if raw_sizes:
+            try:
+                sizes = json.loads(raw_sizes) if isinstance(raw_sizes, str) else list(raw_sizes)
+                if len(sizes) == 3:
+                    restored_sizes = [int(value) for value in sizes]
+                    self._pending_splitter_sizes = restored_sizes
+                    self._splitter.setSizes(restored_sizes)
+            except (TypeError, ValueError, json.JSONDecodeError):
+                pass
+        try:
+            tab_index = int(self._settings.value("ui/current_tab", 0))
+        except (TypeError, ValueError):
+            return
+        if 0 <= tab_index < self.param_tabs.count():
+            self.param_tabs.setCurrentIndex(tab_index)
+
+    def _save_session_settings(self) -> None:
+        if self._settings is None:
+            return
+        self._settings.setValue("ui/window_geometry", self.saveGeometry())
+        self._settings.setValue("ui/splitter_sizes", json.dumps(self._splitter.sizes()))
+        self._settings.setValue("ui/current_tab", int(self.param_tabs.currentIndex()))
+        self._settings.setValue("catalog/last_path", self._catalog_path)
+        try:
+            snapshot = self._capture_parameter_snapshot()
+        except Exception as exc:  # 避免关闭窗口时因参数暂时非法而丢失其他 UI 状态
+            self.statusBar().showMessage(f"无法保存上次参数: {exc}")
+        else:
+            self._settings.setValue("params/last", snapshot_to_json(snapshot))
+        self._settings.sync()
 
     def _build_left_panel(self) -> QWidget:
         panel = QWidget()
@@ -642,23 +750,57 @@ class StarSimMainWindow(QMainWindow):
         m_hi = float(self._catalog.mags.max()) if n else 0.0
         self.lbl_catalog.setText(f"{self._catalog_source}\n共 {n} 颗星，星等 [{m_lo:.2f}, {m_hi:.2f}]")
 
+    def _use_synthetic_catalog(self, *, mark_dirty: bool = True) -> None:
+        self._catalog = generate_synthetic_catalog(num_stars=4000, seed=0)
+        self._catalog_path = ""
+        self._catalog_source = "内置合成星表 (4000 颗)"
+        self._refresh_catalog_label()
+        if mark_dirty:
+            self._mark_preview_dirty()
+
+    def _load_mat_catalog_from_path(self, path: str | Path, *, notify: bool) -> bool:
+        try:
+            catalog = load_mat_catalog(path)
+        except Exception as exc:
+            message = f"加载星表失败: {path}\n{exc}"
+            if notify:
+                QMessageBox.critical(self, "加载星表失败", str(exc))
+            else:
+                self.statusBar().showMessage(message)
+            return False
+        self._catalog = catalog
+        self._catalog_path = str(path)
+        self._catalog_source = f"MAT 星表: {Path(path).name}"
+        self._refresh_catalog_label()
+        self._mark_preview_dirty()
+        return True
+
+    def _apply_catalog_path(self, catalog_path: str | None, *, notify: bool) -> None:
+        if catalog_path is None:
+            return
+        if catalog_path == "":
+            self._use_synthetic_catalog(mark_dirty=False)
+            return
+        path = Path(catalog_path).expanduser()
+        if not path.is_file():
+            self._use_synthetic_catalog(mark_dirty=False)
+            message = f"预设中的星表不存在，已回退到内置合成星表: {catalog_path}"
+            if notify:
+                QMessageBox.warning(self, "星表不存在", message)
+            else:
+                self.statusBar().showMessage(message)
+            return
+        if not self._load_mat_catalog_from_path(path, notify=notify):
+            self._use_synthetic_catalog(mark_dirty=False)
+
     def _on_load_mat_catalog(self) -> None:
         path, _ = QFileDialog.getOpenFileName(self, "选择 HIP .mat 星表", "", "MAT Files (*.mat)")
         if not path:
             return
-        try:
-            self._catalog = load_mat_catalog(path)
-            self._catalog_source = f"MAT 星表: {Path(path).name}"
-            self._refresh_catalog_label()
-            self._mark_preview_dirty()
-        except Exception as exc:
-            QMessageBox.critical(self, "加载星表失败", str(exc))
+        self._load_mat_catalog_from_path(path, notify=True)
 
     def _on_reset_synthetic_catalog(self) -> None:
-        self._catalog = generate_synthetic_catalog(num_stars=4000, seed=0)
-        self._catalog_source = "内置合成星表 (4000 颗)"
-        self._refresh_catalog_label()
-        self._mark_preview_dirty()
+        self._use_synthetic_catalog(mark_dirty=True)
 
     def _on_add_anomaly(self) -> None:
         spec = AnomalySpec(
@@ -746,6 +888,203 @@ class StarSimMainWindow(QMainWindow):
         )
         return cam, cfg, int(self.spin_seed.value())
 
+    # ------------------------------------------------------------------
+    # 参数快照、预设与启动恢复
+    # ------------------------------------------------------------------
+    def _capture_parameter_snapshot(self) -> ParameterSnapshot:
+        cam, cfg, seed = self._collect_params()
+        return ParameterSnapshot(
+            camera=cam,
+            config=cfg,
+            seed=seed,
+            anomalies=list(self._anomalies),
+            catalog_path=self._catalog_path,
+        )
+
+    def _apply_parameter_snapshot(
+        self,
+        snapshot: ParameterSnapshot,
+        *,
+        notify_catalog_missing: bool = False,
+    ) -> None:
+        cam = snapshot.camera
+        cfg = snapshot.config
+
+        self.spin_width.setValue(int(cam.width))
+        self.spin_height.setValue(int(cam.height))
+        self.spin_focal.setValue(float(cam.focal_length_px))
+        self.spin_psf.setValue(float(cam.psf_sigma_px))
+
+        self.spin_frames.setValue(int(cfg.frames))
+        self.spin_dt.setValue(float(cfg.frame_interval_s))
+        self.spin_wx.setValue(float(cfg.omega_cam_deg_s[0]))
+        self.spin_wy.setValue(float(cfg.omega_cam_deg_s[1]))
+        self.spin_wz.setValue(float(cfg.omega_cam_deg_s[2]))
+        self.chk_zero_motion.setChecked(bool(cfg.zero_motion))
+        self.spin_seed.setValue(int(snapshot.seed))
+
+        attitude_index = self.cmb_attitude.findData(cfg.attitude_mode)
+        if attitude_index >= 0:
+            self.cmb_attitude.setCurrentIndex(attitude_index)
+        self.spin_ra.setValue(float(cfg.ra_deg))
+        self.spin_dec.setValue(float(cfg.dec_deg))
+        self.spin_roll.setValue(float(cfg.roll_deg))
+
+        self.spin_mag_limit.setValue(float(cfg.mag_limit))
+        self.spin_flux0.setValue(float(cfg.flux_mag0_dn))
+        self.spin_bg.setValue(float(cfg.background_dn))
+        self.spin_grad_x.setValue(float(cfg.gradient_dn_per_px[0]))
+        self.spin_grad_y.setValue(float(cfg.gradient_dn_per_px[1]))
+        self.spin_sigma0.setValue(float(cfg.sigma0_dn))
+        self.spin_jitter.setValue(float(cfg.jitter_sigma_px))
+
+        photometry_index = self.cmb_photometry.findData(cfg.photometry_mode)
+        if photometry_index >= 0:
+            self.cmb_photometry.setCurrentIndex(photometry_index)
+        self.spin_bright_count.setValue(int(cfg.bright_count))
+        self.spin_bright_snr.setValue(float(cfg.bright_peak_snr))
+        self.spin_weak_min.setValue(float(cfg.weak_peak_snr_min))
+        self.spin_weak_max.setValue(float(cfg.weak_peak_snr_max))
+
+        self._anomalies = list(snapshot.anomalies)
+        self.lbl_anom_count.setText(f"当前异常数: {len(self._anomalies)}")
+
+        self._apply_catalog_path(
+            snapshot.catalog_path, notify=notify_catalog_missing
+        )
+
+        self._on_zero_motion_toggled(self.chk_zero_motion.isChecked())
+        self._on_attitude_changed()
+        self._on_photometry_changed()
+        self._mark_preview_dirty()
+
+    def _reset_default_parameters(self) -> None:
+        self._apply_parameter_snapshot(default_parameter_snapshot())
+
+    def _last_preset_dir(self) -> Path:
+        if self._settings is not None:
+            last = self._settings.value("presets/last_dir", "")
+            if last:
+                return Path(str(last)).expanduser()
+        return default_presets_dir()
+
+    def _remember_preset_dir(self, path: str | Path) -> None:
+        if self._settings is not None:
+            self._settings.setValue("presets/last_dir", str(Path(path).expanduser().parent))
+            self._settings.sync()
+
+    def _on_save_preset(self) -> None:
+        start = self._last_preset_dir()
+        try:
+            start.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            pass
+        path, _ = QFileDialog.getSaveFileName(
+            self,
+            "保存参数预设",
+            str(start / "参数预设.json"),
+            "JSON Files (*.json)",
+        )
+        if not path:
+            return
+        try:
+            saved = save_preset(path, self._capture_parameter_snapshot())
+        except Exception as exc:
+            QMessageBox.critical(self, "保存参数预设失败", str(exc))
+            return
+        self._remember_preset_dir(saved)
+        self.statusBar().showMessage(f"已保存参数预设: {saved}")
+
+    def _on_load_preset(self) -> None:
+        path, _ = QFileDialog.getOpenFileName(
+            self,
+            "加载参数预设",
+            str(self._last_preset_dir()),
+            "JSON Files (*.json)",
+        )
+        if not path:
+            return
+        try:
+            snapshot = load_preset(path)
+        except Exception as exc:
+            QMessageBox.critical(self, "加载参数预设失败", str(exc))
+            return
+        self._apply_parameter_snapshot(
+            snapshot, notify_catalog_missing=True
+        )
+        self._remember_preset_dir(path)
+        name = snapshot.name or Path(path).stem
+        self.statusBar().showMessage(f"已加载参数预设: {name} ({path})")
+
+    def _on_reset_default_parameters(self) -> None:
+        self._reset_default_parameters()
+        self.statusBar().showMessage("已恢复默认参数")
+
+    def _prompt_startup_choice(self) -> str | None:
+        box = QMessageBox(self)
+        box.setWindowTitle("启动参数")
+        box.setIcon(QMessageBox.Icon.Question)
+        box.setText("检测到上次使用的参数，是否继续使用？")
+        btn_last = box.addButton("继续上次参数", QMessageBox.ButtonRole.AcceptRole)
+        btn_default = box.addButton("恢复默认参数", QMessageBox.ButtonRole.RejectRole)
+        box.setDefaultButton(btn_last)
+        remember = QCheckBox("记住我的选择")
+        box.setCheckBox(remember)
+        box.exec()
+
+        clicked = box.clickedButton()
+        if clicked is btn_last:
+            choice = "last"
+        elif clicked is btn_default:
+            choice = "default"
+        else:
+            return None
+        if remember.isChecked() and self._settings is not None:
+            self._settings.setValue("startup/mode", choice)
+            self._settings.sync()
+            self._sync_startup_actions()
+        return choice
+
+    def _restore_last_parameters(self, raw: str) -> None:
+        try:
+            snapshot = snapshot_from_json(raw)
+        except ValueError as exc:
+            self.statusBar().showMessage(f"无法恢复上次参数: {exc}")
+            return
+        if snapshot.catalog_path is None and self._settings is not None:
+            last_catalog = self._settings.value("catalog/last_path", None)
+            if last_catalog is not None:
+                snapshot.catalog_path = str(last_catalog)
+
+        requested_catalog = snapshot.catalog_path
+        self._apply_parameter_snapshot(
+            snapshot, notify_catalog_missing=False
+        )
+        if requested_catalog and self._catalog_path != requested_catalog:
+            self.statusBar().showMessage(
+                f"已恢复上次参数；星表不可用，已回退到内置合成星表: {requested_catalog}"
+            )
+        else:
+            self.statusBar().showMessage("已恢复上次参数")
+
+    def apply_startup_parameters(self) -> None:
+        if self._settings is None:
+            return
+        raw = self._settings.value("params/last", "")
+        if not raw:
+            return
+        mode = self._current_startup_mode()
+        if mode == "default":
+            return
+        if mode == "last":
+            self._restore_last_parameters(str(raw))
+            return
+        choice = self._prompt_startup_choice()
+        if choice == "last":
+            self._restore_last_parameters(str(raw))
+        elif choice == "default":
+            self._reset_default_parameters()
+
     def _on_generate_preview(self) -> None:
         if self._thread is not None:
             return
@@ -758,6 +1097,7 @@ class StarSimMainWindow(QMainWindow):
         self.btn_generate.setEnabled(False)
         self.btn_save.setEnabled(False)
         self.param_tabs.setEnabled(False)
+        self.param_menu.setEnabled(False)
         self.statusBar().showMessage("正在后台渲染星图序列...")
 
         self._thread = QThread(self)
@@ -773,10 +1113,19 @@ class StarSimMainWindow(QMainWindow):
         self._thread.finished.connect(self._thread.deleteLater)
         self._thread.start()
 
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        # 窗口首次显示后布局才最终生效，此时再应用一次记住的分割条尺寸。
+        if self._pending_splitter_sizes is not None:
+            sizes = self._pending_splitter_sizes
+            self._pending_splitter_sizes = None
+            self._splitter.setSizes(sizes)
+
     def closeEvent(self, event) -> None:
         if self._thread is not None:
             self._thread.quit()
             self._thread.wait()
+        self._save_session_settings()
         super().closeEvent(event)
 
     def _on_thread_finished(self) -> None:
@@ -786,6 +1135,7 @@ class StarSimMainWindow(QMainWindow):
         self.btn_load_scene.setEnabled(True)
         self.btn_save.setEnabled(self._scene is not None)
         self.param_tabs.setEnabled(True)
+        self.param_menu.setEnabled(True)
 
     def _on_sim_finished(self, scene: SimulatedScene) -> None:
         self._set_scene(scene)

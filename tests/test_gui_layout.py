@@ -164,6 +164,7 @@ def test_rendering_disables_parameter_tabs_and_save() -> None:
         window.spin_frames.setValue(1)
         window.btn_generate.click()
         assert not window.param_tabs.isEnabled()
+        assert not window.param_menu.isEnabled()
         assert not window.btn_generate.isEnabled()
         assert not window.btn_load_scene.isEnabled()
         assert not window.btn_save.isEnabled()
@@ -175,6 +176,7 @@ def test_rendering_disables_parameter_tabs_and_save() -> None:
 
         assert window._thread is None
         assert window.param_tabs.isEnabled()
+        assert window.param_menu.isEnabled()
         assert window.btn_generate.isEnabled()
         assert window.btn_load_scene.isEnabled()
         assert window.btn_save.isEnabled()
