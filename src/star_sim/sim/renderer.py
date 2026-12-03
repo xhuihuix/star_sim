@@ -69,11 +69,9 @@ def _add_streak(image: np.ndarray, xy: np.ndarray, anom: AnomalySpec, sigma0_dn:
 def _make_base_background(
     camera: CameraModel, cfg: SimConfig, fpn_map: np.ndarray | None = None
 ) -> np.ndarray:
-    xg, yg = np.meshgrid(
-        np.arange(camera.width, dtype=np.float64),
-        np.arange(camera.height, dtype=np.float64),
-    )
-    bg = cfg.background_dn + cfg.gradient_dn_per_px[0] * xg + cfg.gradient_dn_per_px[1] * yg
+    x = np.arange(camera.width, dtype=np.float64)
+    y = np.arange(camera.height, dtype=np.float64)[:, None]
+    bg = cfg.background_dn + cfg.gradient_dn_per_px[0] * x + cfg.gradient_dn_per_px[1] * y
     return bg + fpn_map if fpn_map is not None else bg
 
 
@@ -89,6 +87,7 @@ def _inside_image(xy, camera, margin):
 
 
 _RENDER_MARGIN = -15.0
+_UINT16_MAX = np.iinfo(np.uint16).max
 
 
 def _controlled_flux(mags, ids, dirs, camera, cfg, attitudes, psf_sigma):
@@ -199,11 +198,12 @@ def simulate_starfield(
             anom_dirs.append(None)
 
     noise_scale = scfg.sigma0_dn or np.nan
-    images_f64 = np.empty((K, H, W), dtype=np.float64)
+    images = np.empty((K, H, W), dtype=np.uint16 if scfg.quantize_uint16 else np.float64)
     stars_per_frame: list[FrameStarTruth] = []
 
     for k in range(K):
-        img = base_bg + rng.normal(0.0, scfg.sigma0_dn, size=(H, W))
+        img = rng.normal(0.0, scfg.sigma0_dn, size=(H, W))
+        np.add(base_bg, img, out=img)
         xy_k, on_sensor_k, in_front_k = project_unit_rays(cand_dirs @ R_true[k].T, camera)
 
         in_pad = in_front_k & _inside_image(xy_k, camera, _RENDER_MARGIN)
@@ -241,7 +241,12 @@ def simulate_starfield(
             else:
                 raise ValueError(f"Unknown anomaly kind: {a.kind}")
 
-        images_f64[k] = img
+        if scfg.quantize_uint16:
+            np.rint(img, out=img)
+            np.clip(img, 0.0, _UINT16_MAX, out=img)
+        images[k] = img
+        # Release the frame before allocating the next noise buffer.
+        del img
         idx_vis = np.flatnonzero(on_sensor_k)
         stars_per_frame.append(
             FrameStarTruth(
@@ -253,11 +258,6 @@ def simulate_starfield(
                 snr_matched_approx=np.asarray(matched_dn) / noise_scale,
             )
         )
-
-    if scfg.quantize_uint16:
-        images = np.clip(np.rint(images_f64), 0.0, 65535.0).astype(np.uint16)
-    else:
-        images = images_f64
 
     return SimulatedScene(
         images=images,

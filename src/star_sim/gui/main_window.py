@@ -7,7 +7,7 @@ from pathlib import Path
 
 import numpy as np
 import pyqtgraph as pg
-from PySide6.QtCore import QSettings, Qt, QThread, QTimer, QUrl
+from PySide6.QtCore import QEvent, QSettings, Qt, QThread, QTimer, QUrl
 from PySide6.QtGui import QAction, QActionGroup, QDesktopServices
 from PySide6.QtWidgets import (
     QAbstractSpinBox,
@@ -19,17 +19,15 @@ from PySide6.QtWidgets import (
     QFormLayout,
     QGroupBox,
     QHBoxLayout,
-    QHeaderView,
     QLabel,
     QMainWindow,
     QMessageBox,
     QPushButton,
     QScrollArea,
+    QSizePolicy,
     QSlider,
     QSpinBox,
     QSplitter,
-    QTableWidget,
-    QTableWidgetItem,
     QTabWidget,
     QVBoxLayout,
     QWidget,
@@ -48,9 +46,21 @@ from .param_store import (
     snapshot_from_json,
     snapshot_to_json,
 )
-from .paths import default_presets_dir
+from .paths import default_presets_dir, project_root
+from .resource_estimate import (
+    MEMORY_WARNING_BYTES,
+    ResourceEstimate,
+    estimate_scene_resources,
+    format_bytes,
+)
 from .save_dialog import SaveSceneDialog
+from .star_inspector import StarInspectorWindow
+from .star_table import StarTableWidget, snr_label
 from .workers import SimulationWorker
+
+
+_EMPTY_CURSOR_READOUT = "x=—, y=— | DN=—"
+_STATUS_MESSAGE_MS = 5000
 
 
 class StarSimMainWindow(QMainWindow):
@@ -66,6 +76,7 @@ class StarSimMainWindow(QMainWindow):
         self._catalog_source: str = "内置合成星表 (4000 颗)"
         self._catalog_path: str = ""
         self._scene: SimulatedScene | None = None
+        self._scene_saved_path: Path | None = None
         self._current_frame: int = 0
         self._anomalies: list[AnomalySpec] = []
         self._thread: QThread | None = None
@@ -73,6 +84,7 @@ class StarSimMainWindow(QMainWindow):
         self._text_items: list[pg.TextItem] = []
         self._preview_dirty: bool = False
         self._pending_splitter_sizes: list[int] | None = None
+        self._star_inspector: StarInspectorWindow | None = None
 
         self._play_timer = QTimer(self)
         self._play_timer.setInterval(300)
@@ -95,7 +107,42 @@ class StarSimMainWindow(QMainWindow):
         splitter.addWidget(self._build_center_panel())
         splitter.addWidget(self._build_right_panel())
         splitter.setSizes([360, 760, 320])
-        self.statusBar().showMessage("就绪：点击“生成预览”在内存中渲染星图序列")
+        self._build_status_bar()
+        self._show_status_message("就绪：点击“生成预览”在内存中渲染星图序列", timeout_ms=0)
+
+    def _build_status_bar(self) -> None:
+        """左侧显示场景保存状态，右侧固定显示鼠标坐标与 DN。"""
+        bar = self.statusBar()
+        self.lbl_scene_status = QLabel()
+        self.lbl_scene_status.setTextFormat(Qt.TextFormat.PlainText)
+        self.lbl_scene_status.setObjectName("scene_status")
+        self.lbl_scene_dirty = QLabel("未保存更改")
+        self.lbl_scene_dirty.setObjectName("scene_dirty")
+        self.lbl_scene_dirty.setStyleSheet("color: #ef6c00; font-weight: bold;")
+        self.lbl_scene_dirty.hide()
+        self.lbl_status_message = QLabel()
+        self.lbl_status_message.setTextFormat(Qt.TextFormat.PlainText)
+        self.lbl_status_message.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        self.lbl_cursor_status = QLabel(_EMPTY_CURSOR_READOUT)
+        self.lbl_cursor_status.setObjectName("cursor_status")
+        content = QWidget(bar)
+        layout = QHBoxLayout(content)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.addWidget(self.lbl_scene_status)
+        layout.addWidget(self.lbl_scene_dirty)
+        layout.addWidget(self.lbl_status_message, stretch=1)
+        layout.addWidget(self.lbl_cursor_status)
+        bar.addPermanentWidget(content, stretch=1)
+        self._status_timer = QTimer(self)
+        self._status_timer.setSingleShot(True)
+        self._status_timer.timeout.connect(self.lbl_status_message.clear)
+        self._update_scene_status()
+
+    def _show_status_message(self, message: str, *, timeout_ms: int = _STATUS_MESSAGE_MS) -> None:
+        self._status_timer.stop()
+        self.lbl_status_message.setText(message)
+        if timeout_ms:
+            self._status_timer.start(timeout_ms)
 
     def _build_menus(self) -> None:
         menu = self.menuBar().addMenu("参数(&P)")
@@ -184,7 +231,7 @@ class StarSimMainWindow(QMainWindow):
         try:
             snapshot = self._capture_parameter_snapshot()
         except Exception as exc:  # 避免关闭窗口时因参数暂时非法而丢失其他 UI 状态
-            self.statusBar().showMessage(f"无法保存上次参数: {exc}")
+            self._show_status_message(f"无法保存上次参数: {exc}")
         else:
             self._settings.setValue("params/last", snapshot_to_json(snapshot))
         self._settings.sync()
@@ -540,6 +587,18 @@ class StarSimMainWindow(QMainWindow):
         layout.addWidget(self.btn_generate)
         layout.addWidget(self.btn_save)
         layout.addWidget(self.btn_load_scene)
+
+        self.lbl_resource_estimate = QLabel()
+        self.lbl_resource_estimate.setObjectName("resource_estimate")
+        self.lbl_resource_estimate.setWordWrap(True)
+        self.lbl_resource_estimate.setToolTip(
+            "预计 TIFF 为未压缩 uint16 序列。内存峰值包含输出序列、背景、当前帧和已显示的旧预览图像。"
+            f"达到 {format_bytes(MEMORY_WARNING_BYTES)} 时生成前会确认。"
+        )
+        layout.addWidget(self.lbl_resource_estimate)
+        for spin in (self.spin_width, self.spin_height, self.spin_frames):
+            spin.valueChanged.connect(self._update_resource_estimate)
+        self._update_resource_estimate()
         return bar
 
     def _connect_param_dirty_signals(self) -> None:
@@ -573,6 +632,9 @@ class StarSimMainWindow(QMainWindow):
         self.chk_show_anomalies.setChecked(True)
         btn_auto_contrast = QPushButton("自动对比度 (2%~99.8%)")
         btn_auto_contrast.clicked.connect(self._auto_contrast)
+        btn_reset_view = QPushButton("全图视图")
+        btn_reset_view.setToolTip("恢复完整视场范围；双击星点表行可再次缩放。")
+        btn_reset_view.clicked.connect(self._reset_view)
         for w in (
             self.chk_show_stars,
             self.chk_show_labels,
@@ -582,6 +644,7 @@ class StarSimMainWindow(QMainWindow):
             w.toggled.connect(self._render_current_frame)
             overlay_bar.addWidget(w)
         overlay_bar.addStretch(1)
+        overlay_bar.addWidget(btn_reset_view)
         overlay_bar.addWidget(btn_auto_contrast)
         center_layout.addLayout(overlay_bar)
 
@@ -592,7 +655,7 @@ class StarSimMainWindow(QMainWindow):
         self.plot_item.setLabel("bottom", "x [px]")
         self.plot_item.setLabel("left", "y [px]")
 
-        self.image_item = pg.ImageItem()
+        self.image_item = pg.ImageItem(axisOrder="row-major")
         self.plot_item.addItem(self.image_item)
 
         self.hist_item = pg.HistogramLUTItem()
@@ -611,6 +674,8 @@ class StarSimMainWindow(QMainWindow):
         self.plot_item.addItem(self.highlight_scatter)
 
         self.plot_item.scene().sigMouseMoved.connect(self._on_mouse_moved)
+        self._preview_viewport = self.glw.viewport()
+        self._preview_viewport.installEventFilter(self)
         center_layout.addWidget(self.glw, stretch=1)
 
         frame_bar = QHBoxLayout()
@@ -641,21 +706,11 @@ class StarSimMainWindow(QMainWindow):
         )
         right_layout.addWidget(self.lbl_scene_summary)
 
-        self.star_table = QTableWidget(0, 6)
-        self.star_table.setHorizontalHeaderLabels(
-            ["星号", "星等", "X", "Y", "峰值 SNR*", "匹配 SNR"]
-        )
-        header_tips = {
-            4: "峰值 SNR：单像素峰值通量 / σ0（无噪声理想值），随亚像素位置变化；旧场景可能显示旧 L2 SNR。",
-            5: "匹配滤波 SNR：用 PSF 匹配滤波后的总信噪比。旧 L2 SNR 是旧版按 PSF L2 范数估计的口径，与峰值 SNR 不可直接比较。",
-        }
-        for col, tip in header_tips.items():
-            self.star_table.horizontalHeaderItem(col).setToolTip(tip)
-        self.star_table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
-        self.star_table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
-        self.star_table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
-        self.star_table.cellClicked.connect(self._on_star_row_clicked)
-        right_layout.addWidget(self.star_table)
+        self.star_table = StarTableWidget()
+        self.star_table.starClicked.connect(self._highlight_star)
+        self.star_table.starActivated.connect(self._on_star_row_activated)
+        self.star_table.csvExported.connect(self._on_star_csv_exported)
+        right_layout.addWidget(self.star_table, stretch=1)
         return right_widget
 
     @staticmethod
@@ -702,6 +757,69 @@ class StarSimMainWindow(QMainWindow):
     # ------------------------------------------------------------------
     # 预览状态
     # ------------------------------------------------------------------
+    def _update_resource_estimate(self, *_args) -> None:
+        estimate = self._estimate_resources(
+            self.spin_frames.value(),
+            self.spin_width.value(),
+            self.spin_height.value(),
+        )
+        text = (
+            f"预计 {estimate.frames} 帧 × {estimate.width}×{estimate.height} | "
+            f"TIFF ≈ {format_bytes(estimate.output_bytes)} | "
+            f"内存峰值 ≈ {format_bytes(estimate.peak_memory_bytes)}"
+        )
+        if estimate.exceeds_warning:
+            text += "（达到预警阈值，生成前会确认）"
+            self.lbl_resource_estimate.setStyleSheet(
+                "color: #c62828; font-weight: bold;"
+            )
+        else:
+            self.lbl_resource_estimate.setStyleSheet("color: #666;")
+        self.lbl_resource_estimate.setText(text)
+
+    def _estimate_resources(self, frames: int, width: int, height: int) -> ResourceEstimate:
+        retained_bytes = self._scene.images.nbytes if self._scene is not None else 0
+        return estimate_scene_resources(frames, width, height, retained_image_bytes=retained_bytes)
+
+    def _confirm_large_render(self, estimate: ResourceEstimate) -> bool:
+        box = QMessageBox(self)
+        box.setWindowTitle("内存占用过高")
+        box.setIcon(QMessageBox.Icon.Warning)
+        box.setText("当前参数预计占用大量内存，可能导致程序无响应或崩溃。")
+        box.setInformativeText(
+            f"预计内存峰值 ≈ {format_bytes(estimate.peak_memory_bytes)}，"
+            f"达到预警阈值 {format_bytes(MEMORY_WARNING_BYTES)}。\n"
+            f"建议降低帧数或分辨率。仍要生成吗？"
+        )
+        box.setStandardButtons(
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No
+        )
+        box.setDefaultButton(QMessageBox.StandardButton.No)
+        return box.exec() == QMessageBox.StandardButton.Yes
+
+    def _update_scene_status(self) -> None:
+        if not hasattr(self, "lbl_scene_status"):
+            return
+        if self._scene is None:
+            text = "当前场景: 未生成"
+        elif self._scene_saved_path is None:
+            text = "当前场景: 未保存"
+        else:
+            text = f"当前场景: 已保存到 {self._format_scene_path(self._scene_saved_path)}"
+        self.lbl_scene_status.setText(text)
+
+        unsaved = self._scene is not None and (
+            self._scene_saved_path is None or self._preview_dirty
+        )
+        self.lbl_scene_dirty.setVisible(unsaved)
+
+    @staticmethod
+    def _format_scene_path(path: Path) -> str:
+        try:
+            return path.resolve().relative_to(project_root() or Path.cwd()).as_posix()
+        except (OSError, ValueError):
+            return str(path)
+
     def _mark_preview_dirty(self, *_args) -> None:
         if self._preview_dirty:
             return
@@ -723,6 +841,7 @@ class StarSimMainWindow(QMainWindow):
             style = "color: #2e7d32;"
         self.lbl_preview_state.setText(text)
         self.lbl_preview_state.setStyleSheet(style)
+        self._update_scene_status()
 
     def _confirm_save_stale_preview(self) -> bool:
         if not self._preview_dirty:
@@ -766,7 +885,7 @@ class StarSimMainWindow(QMainWindow):
             if notify:
                 QMessageBox.critical(self, "加载星表失败", str(exc))
             else:
-                self.statusBar().showMessage(message)
+                self._show_status_message(message)
             return False
         self._catalog = catalog
         self._catalog_path = str(path)
@@ -788,7 +907,7 @@ class StarSimMainWindow(QMainWindow):
             if notify:
                 QMessageBox.warning(self, "星表不存在", message)
             else:
-                self.statusBar().showMessage(message)
+                self._show_status_message(message)
             return
         if not self._load_mat_catalog_from_path(path, notify=notify):
             self._use_synthetic_catalog(mark_dirty=False)
@@ -993,7 +1112,7 @@ class StarSimMainWindow(QMainWindow):
             QMessageBox.critical(self, "保存参数预设失败", str(exc))
             return
         self._remember_preset_dir(saved)
-        self.statusBar().showMessage(f"已保存参数预设: {saved}")
+        self._show_status_message(f"已保存参数预设: {saved}")
 
     def _on_load_preset(self) -> None:
         path, _ = QFileDialog.getOpenFileName(
@@ -1014,11 +1133,11 @@ class StarSimMainWindow(QMainWindow):
         )
         self._remember_preset_dir(path)
         name = snapshot.name or Path(path).stem
-        self.statusBar().showMessage(f"已加载参数预设: {name} ({path})")
+        self._show_status_message(f"已加载参数预设: {name} ({path})")
 
     def _on_reset_default_parameters(self) -> None:
         self._reset_default_parameters()
-        self.statusBar().showMessage("已恢复默认参数")
+        self._show_status_message("已恢复默认参数")
 
     def _prompt_startup_choice(self) -> str | None:
         box = QMessageBox(self)
@@ -1049,7 +1168,7 @@ class StarSimMainWindow(QMainWindow):
         try:
             snapshot = snapshot_from_json(raw)
         except ValueError as exc:
-            self.statusBar().showMessage(f"无法恢复上次参数: {exc}")
+            self._show_status_message(f"无法恢复上次参数: {exc}")
             return
         if snapshot.catalog_path is None and self._settings is not None:
             last_catalog = self._settings.value("catalog/last_path", None)
@@ -1061,11 +1180,11 @@ class StarSimMainWindow(QMainWindow):
             snapshot, notify_catalog_missing=False
         )
         if requested_catalog and self._catalog_path != requested_catalog:
-            self.statusBar().showMessage(
+            self._show_status_message(
                 f"已恢复上次参数；星表不可用，已回退到内置合成星表: {requested_catalog}"
             )
         else:
-            self.statusBar().showMessage("已恢复上次参数")
+            self._show_status_message("已恢复上次参数")
 
     def apply_startup_parameters(self) -> None:
         if self._settings is None:
@@ -1093,12 +1212,16 @@ class StarSimMainWindow(QMainWindow):
         except ValueError as exc:
             QMessageBox.warning(self, "参数错误", str(exc))
             return
+        estimate = self._estimate_resources(cfg.frames, cam.width, cam.height)
+        if estimate.exceeds_warning and not self._confirm_large_render(estimate):
+            self._show_status_message("已取消生成：预计内存占用过高")
+            return
         self.btn_load_scene.setEnabled(False)
         self.btn_generate.setEnabled(False)
         self.btn_save.setEnabled(False)
         self.param_tabs.setEnabled(False)
         self.param_menu.setEnabled(False)
-        self.statusBar().showMessage("正在后台渲染星图序列...")
+        self._show_status_message("正在后台渲染星图序列...", timeout_ms=0)
 
         self._thread = QThread(self)
         self._worker = SimulationWorker(self._catalog, cam, cfg, seed, list(self._anomalies))
@@ -1139,16 +1262,21 @@ class StarSimMainWindow(QMainWindow):
 
     def _on_sim_finished(self, scene: SimulatedScene) -> None:
         self._set_scene(scene)
-        self.statusBar().showMessage("预览生成完成（尚未写入磁盘）")
+        self._show_status_message("预览生成完成（尚未写入磁盘）")
 
     def _on_sim_failed(self, err: str) -> None:
         QMessageBox.critical(self, "仿真失败", err)
-        self.statusBar().showMessage("仿真失败")
+        self._show_status_message("仿真失败")
 
-    def _set_scene(self, scene: SimulatedScene) -> None:
+    def _set_scene(
+        self, scene: SimulatedScene, *, saved_path: str | Path | None = None
+    ) -> None:
         self._play_timer.stop()
         self.btn_play.setChecked(False)
+        if self._star_inspector is not None:
+            self._star_inspector.clear_scene()
         self._scene = scene
+        self._scene_saved_path = Path(saved_path) if saved_path is not None else None
         self._current_frame = 0
         self.btn_save.setEnabled(True)
         self.btn_reuse_attitude.setEnabled(True)
@@ -1158,10 +1286,13 @@ class StarSimMainWindow(QMainWindow):
         self.slider_frame.blockSignals(False)
 
         self.highlight_scatter.clear()
+        self.lbl_cursor_status.setText(_EMPTY_CURSOR_READOUT)
         self._render_current_frame()
         self._auto_contrast()
+        self._reset_view()
         self._preview_dirty = False
         self._update_preview_state_label()
+        self._update_resource_estimate()
 
     def _auto_contrast(self) -> None:
         if self._scene is None:
@@ -1172,8 +1303,15 @@ class StarSimMainWindow(QMainWindow):
             hi = lo + 1.0
         self.hist_item.setLevels(float(lo), float(hi))
 
+    def _reset_view(self) -> None:
+        if self._scene is None:
+            return
+        self.plot_item.setRange(rect=self.image_item.boundingRect(), padding=0)
+
     def _on_frame_changed(self, idx: int) -> None:
         self._current_frame = int(idx)
+        self.highlight_scatter.clear()
+        self.lbl_cursor_status.setText(_EMPTY_CURSOR_READOUT)
         self._render_current_frame()
 
     def _on_toggle_play(self, playing: bool) -> None:
@@ -1207,7 +1345,7 @@ class StarSimMainWindow(QMainWindow):
 
         truth_k = self._scene.stars_per_frame[k]
         w_deg = np.rad2deg(self._scene.omega_cam_rad_s)
-        snr_name = "旧 L2 SNR" if truth_k.snr_matched_approx is None else "峰值 SNR"
+        snr_name = snr_label(truth_k)
         ra, dec, roll = attitude_to_radec(self._scene.R_true[k])
         self.lbl_scene_summary.setText(
             f"当前姿态: RA={ra:.4f}°, Dec={dec:.4f}°, Roll={roll:.4f}°\n"
@@ -1261,46 +1399,59 @@ class StarSimMainWindow(QMainWindow):
         else:
             self.anom_scatter.clear()
 
-        self._populate_star_table(truth_k)
+        self.star_table.set_truth(truth_k, frame_index=k)
 
-    def _populate_star_table(self, truth_k) -> None:
-        header_item = QTableWidgetItem("旧 L2 SNR" if truth_k.snr_matched_approx is None else "峰值 SNR")
-        header_item.setToolTip(
-            "峰值 SNR：单像素峰值通量 / σ0（无噪声理想值），随亚像素位置变化。"
-            "旧场景缺少匹配滤波 SNR 时，此列显示旧 L2 SNR。"
-        )
-        self.star_table.setHorizontalHeaderItem(4, header_item)
-        n = int(truth_k.star_ids.shape[0])
-        self.star_table.setRowCount(n)
-        for i in range(n):
-            vals = (
-                str(int(truth_k.star_ids[i])),
-                f"{truth_k.mags[i]:.2f}",
-                f"{truth_k.xy_true_px[i, 0]:.2f}",
-                f"{truth_k.xy_true_px[i, 1]:.2f}",
-                f"{truth_k.snr_peak_approx[i]:.2f}",
-                "—" if truth_k.snr_matched_approx is None else f"{truth_k.snr_matched_approx[i]:.2f}",
-            )
-            for col, val in enumerate(vals):
-                self.star_table.setItem(i, col, QTableWidgetItem(val))
-
-    def _on_star_row_clicked(self, row: int, _col: int) -> None:
+    def _highlight_star(self, row: int) -> tuple[float, float] | None:
         if self._scene is None:
-            return
+            return None
         truth_k = self._scene.stars_per_frame[self._current_frame]
-        if 0 <= row < truth_k.xy_true_px.shape[0]:
-            x, y = float(truth_k.xy_true_px[row, 0]), float(truth_k.xy_true_px[row, 1])
-            self.highlight_scatter.setData([{"pos": (x, y)}])
+        if not 0 <= row < truth_k.xy_true_px.shape[0]:
+            return None
+        x, y = map(float, truth_k.xy_true_px[row])
+        self.highlight_scatter.setData(x=[x], y=[y])
+        return x, y
+
+    def _on_star_row_activated(self, row: int) -> None:
+        """双击星点行：居中缩放并打开局部归一化检查窗口。"""
+        position = self._highlight_star(row)
+        if position is None or self._scene is None:
+            return
+        x, y = position
+
+        camera = self._scene.camera
+        span = min(max(48.0, min(camera.width, camera.height) * 0.15), 256.0)
+        self.plot_item.setRange(
+            xRange=(x - span / 2.0, x + span / 2.0),
+            yRange=(y - span / 2.0, y + span / 2.0),
+            padding=0,
+        )
+
+        if self._star_inspector is None:
+            self._star_inspector = StarInspectorWindow(self)
+        self._star_inspector.show_star(self._scene, self._current_frame, row)
+        self._star_inspector.show()
+        self._star_inspector.raise_()
+        self._star_inspector.activateWindow()
+
+    def _on_star_csv_exported(self, path: str) -> None:
+        self._show_status_message(f"已导出星点 CSV: {path}")
+
+    def eventFilter(self, watched, event) -> bool:
+        if watched is getattr(self, "_preview_viewport", None) and event.type() == QEvent.Type.Leave:
+            self.lbl_cursor_status.setText(_EMPTY_CURSOR_READOUT)
+        return super().eventFilter(watched, event)
 
     def _on_mouse_moved(self, pos) -> None:
-        if self._scene is None or not self.plot_item.sceneBoundingRect().contains(pos):
-            return
-        pt = self.plot_item.vb.mapSceneToView(pos)
-        ix, iy = int(np.rint(pt.x())), int(np.rint(pt.y()))
-        img = self._scene.images[self._current_frame]
-        H, W = img.shape
-        if 0 <= ix < W and 0 <= iy < H:
-            self.statusBar().showMessage(f"x={pt.x():.2f}, y={pt.y():.2f} | 像素[{iy}, {ix}] DN={int(img[iy, ix])}")
+        text = _EMPTY_CURSOR_READOUT
+        view = self.plot_item.vb
+        if self._scene is not None and view.sceneBoundingRect().contains(pos):
+            pt = view.mapSceneToView(pos)
+            ix, iy = int(np.rint(pt.x())), int(np.rint(pt.y()))
+            img = self._scene.images[self._current_frame]
+            height, width = img.shape
+            if 0 <= ix < width and 0 <= iy < height:
+                text = f"x={pt.x():.2f}, y={pt.y():.2f} | DN={int(img[iy, ix])}"
+        self.lbl_cursor_status.setText(text)
 
     def _on_save_scene(self) -> None:
         scene = self._scene
@@ -1317,7 +1468,9 @@ class StarSimMainWindow(QMainWindow):
                 dialog.target_dir,
                 overwrite=dialog.overwrite_existing,
             )
-            self.statusBar().showMessage(f"已保存场景至: {saved}")
+            self._scene_saved_path = Path(saved)
+            self._update_scene_status()
+            self._show_status_message(f"已保存场景至: {saved}")
             box = QMessageBox(self)
             box.setWindowTitle("保存成功")
             box.setIcon(QMessageBox.Icon.Information)
@@ -1337,7 +1490,7 @@ class StarSimMainWindow(QMainWindow):
             return
         try:
             scene = load_scene(scene_dir)
-            self._set_scene(scene)
-            self.statusBar().showMessage(f"已加载场景: {scene_dir}")
+            self._set_scene(scene, saved_path=scene_dir)
+            self._show_status_message(f"已加载场景: {scene_dir}")
         except Exception as exc:
             QMessageBox.critical(self, "读取场景失败", str(exc))

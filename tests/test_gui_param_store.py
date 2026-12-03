@@ -470,7 +470,7 @@ def test_preset_menu_actions_save_and_load(tmp_path: Path, monkeypatch) -> None:
         assert window.spin_seed.value() == 777
         assert window.cmb_photometry.currentData() == "controlled"
         assert window.spin_bright_count.value() == 4
-        assert "已加载参数预设" in window.statusBar().currentMessage()
+        assert "已加载参数预设" in window.lbl_status_message.text()
     finally:
         window.close()
         app.processEvents()

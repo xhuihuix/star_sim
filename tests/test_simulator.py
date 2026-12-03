@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
+
 import numpy as np
 
 from star_sim import AnomalySpec, CameraModel, SimConfig, generate_synthetic_catalog, simulate_starfield
@@ -34,3 +36,16 @@ def test_anomaly_injection_increases_local_signal() -> None:
 
     assert np.array_equal(clean.images[0], dirty.images[0])
     assert int(dirty.images[1, 80, 100]) > int(clean.images[1, 80, 100]) + 300
+
+
+def test_frame_quantization_matches_float_output_with_clipping() -> None:
+    catalog = generate_synthetic_catalog(num_stars=100, seed=1)
+    camera = CameraModel.pinhole(width=64, height=48)
+    config = SimConfig(frames=3, gradient_dn_per_px=(1200.0, -25.0))
+    float_scene = simulate_starfield(catalog, camera, replace(config, quantize_uint16=False), seed=23)
+    uint16_scene = simulate_starfield(catalog, camera, config, seed=23)
+
+    assert float_scene.images.min() < 0
+    assert float_scene.images.max() > np.iinfo(np.uint16).max
+    expected = np.clip(np.rint(float_scene.images), 0, np.iinfo(np.uint16).max).astype(np.uint16)
+    np.testing.assert_array_equal(uint16_scene.images, expected)

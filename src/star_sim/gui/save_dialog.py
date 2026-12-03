@@ -25,6 +25,7 @@ from star_sim.core.types import SimulatedScene
 from star_sim.io import SceneDestination, inspect_scene_destination
 
 from .paths import default_output_root
+from .resource_estimate import estimate_scene_resources, format_bytes
 
 
 _SETTINGS_ORG = "StarSim"
@@ -65,15 +66,6 @@ def validate_scene_name(name: str) -> str | None:
     return None
 
 
-def _format_bytes(num_bytes: int) -> str:
-    value = float(max(num_bytes, 0))
-    for unit in ("B", "KB", "MB", "GB"):
-        if value < 1024.0 or unit == "GB":
-            return f"{value:.1f} {unit}"
-        value /= 1024.0
-    return f"{value:.1f} GB"
-
-
 class SaveSceneDialog(QDialog):
     """保存场景对话框。
 
@@ -104,10 +96,11 @@ class SaveSceneDialog(QDialog):
 
         layout = QVBoxLayout(self)
 
+        estimate = estimate_scene_resources(scene.num_frames, scene.camera.width, scene.camera.height)
         info = QLabel(
             f"分辨率 {scene.camera.width}×{scene.camera.height} px"
             f" | 帧数 {scene.num_frames}"
-            f" | 预计 TIFF 体积 {_format_bytes(scene.num_frames * scene.camera.width * scene.camera.height * 2)}"
+            f" | 预计 TIFF 体积 {format_bytes(estimate.output_bytes)}"
         )
         info.setWordWrap(True)
         layout.addWidget(info)
