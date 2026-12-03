@@ -22,7 +22,7 @@ from PySide6.QtWidgets import (
 )
 
 from star_sim.core.types import SimulatedScene
-from star_sim.io.exporter import SceneDestination, inspect_scene_destination
+from star_sim.io import SceneDestination, inspect_scene_destination
 
 
 _SETTINGS_ORG = "StarSim"

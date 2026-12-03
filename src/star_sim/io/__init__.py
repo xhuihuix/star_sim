@@ -1,5 +1,17 @@
 """数据集导出与读取接口（uint16 TIFF + metadata.json）。"""
 
-from .exporter import export_scene, load_scene
+from .exporter import (
+    SceneDestination,
+    export_scene,
+    inspect_scene_destination,
+    load_scene,
+    replace_scene_directory,
+)
 
-__all__ = ["export_scene", "load_scene"]
+__all__ = [
+    "SceneDestination",
+    "export_scene",
+    "inspect_scene_destination",
+    "load_scene",
+    "replace_scene_directory",
+]

@@ -21,7 +21,7 @@ from star_sim import (
     simulate_starfield,
 )
 
-from star_sim.io.exporter import replace_scene_directory
+from star_sim.io import replace_scene_directory
 
 
 def test_export_and_load_roundtrip() -> None:

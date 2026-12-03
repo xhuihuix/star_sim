@@ -29,13 +29,14 @@ from PySide6.QtWidgets import (
     QSplitter,
     QTableWidget,
     QTableWidgetItem,
+    QTabWidget,
     QVBoxLayout,
     QWidget,
 )
 
 from star_sim.core.catalog import generate_synthetic_catalog, load_mat_catalog
 from star_sim.core.types import AnomalySpec, CameraModel, SimConfig, SimulatedScene, StarCatalog
-from star_sim.io.exporter import load_scene, replace_scene_directory
+from star_sim.io import load_scene, replace_scene_directory
 from star_sim.core.psf import centered_psf_norm
 from star_sim.sim.motion import attitude_to_radec
 from .save_dialog import SaveSceneDialog
@@ -58,6 +59,7 @@ class StarSimMainWindow(QMainWindow):
         self._thread: QThread | None = None
         self._worker: SimulationWorker | None = None
         self._text_items: list[pg.TextItem] = []
+        self._preview_dirty: bool = False
 
         self._play_timer = QTimer(self)
         self._play_timer.setInterval(300)
@@ -65,193 +67,394 @@ class StarSimMainWindow(QMainWindow):
 
         self._build_ui()
         self._refresh_catalog_label()
+        self._update_preview_state_label()
 
+    # ------------------------------------------------------------------
+    # UI 构建
+    # ------------------------------------------------------------------
     def _build_ui(self) -> None:
         splitter = QSplitter(Qt.Orientation.Horizontal, self)
         self.setCentralWidget(splitter)
+        splitter.addWidget(self._build_left_panel())
+        splitter.addWidget(self._build_center_panel())
+        splitter.addWidget(self._build_right_panel())
+        splitter.setSizes([360, 760, 320])
+        self.statusBar().showMessage("就绪：点击“生成预览”在内存中渲染星图序列")
 
-        # --- 左侧：参数控制面板 ---
-        left_scroll = QScrollArea()
-        left_scroll.setWidgetResizable(True)
-        left_scroll.setMinimumWidth(340)
-        left_panel = QWidget()
-        left_layout = QVBoxLayout(left_panel)
-        left_scroll.setWidget(left_panel)
-        splitter.addWidget(left_scroll)
+    def _build_left_panel(self) -> QWidget:
+        panel = QWidget()
+        panel.setMinimumWidth(340)
+        layout = QVBoxLayout(panel)
+        layout.setContentsMargins(4, 4, 4, 4)
+        layout.setSpacing(6)
 
-        # 1. 星表组
-        cat_group = QGroupBox("星表数据源")
-        cat_layout = QVBoxLayout(cat_group)
+        self.param_tabs = QTabWidget()
+        self.param_tabs.setObjectName("param_tabs")
+        self._add_tab("基础", self._build_basic_tab(), "tab_basic")
+        self._add_tab("运动与姿态", self._build_motion_tab(), "tab_motion")
+        self._add_tab("光度噪声", self._build_photometry_tab(), "tab_photometry")
+        self._add_tab("异常注入", self._build_anomaly_tab(), "tab_anomaly")
+        layout.addWidget(self.param_tabs, stretch=1)
+
+        # 操作按钮固定在底部，永远不随参数页滚动。
+        layout.addWidget(self._build_action_bar())
+        self._connect_param_dirty_signals()
+        return panel
+
+    def _add_tab(self, title: str, page: QWidget, object_name: str) -> None:
+        """把参数页包进独立滚动区后加入 QTabWidget。"""
+        page.setObjectName(f"{object_name}_page")
+        scroll = QScrollArea()
+        scroll.setObjectName(object_name)
+        scroll.setWidgetResizable(True)
+        scroll.setWidget(page)
+        self.param_tabs.addTab(scroll, title)
+
+    @staticmethod
+    def _new_tab_page(*groups: QWidget) -> QWidget:
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(6, 6, 6, 6)
+        layout.setSpacing(8)
+        for group in groups:
+            layout.addWidget(group)
+        layout.addStretch(1)
+        return page
+
+    def _build_basic_tab(self) -> QWidget:
+        return self._new_tab_page(self._build_catalog_group(), self._build_camera_group())
+
+    def _build_motion_tab(self) -> QWidget:
+        return self._new_tab_page(self._build_motion_group(), self._build_attitude_group())
+
+    def _build_photometry_tab(self) -> QWidget:
+        return self._new_tab_page(
+            self._build_photometry_group(), self._build_controlled_group()
+        )
+
+    def _build_anomaly_tab(self) -> QWidget:
+        return self._new_tab_page(self._build_anomaly_group())
+
+    def _build_catalog_group(self) -> QGroupBox:
+        group = QGroupBox("星表数据源")
+        layout = QVBoxLayout(group)
         self.lbl_catalog = QLabel()
         self.lbl_catalog.setWordWrap(True)
-        btn_row_cat = QHBoxLayout()
+        btn_row = QHBoxLayout()
         btn_load_mat = QPushButton("加载 .mat 星表")
+        btn_load_mat.setToolTip("从 .mat 文件加载 HIP 等星表；星号、星等与惯性方向将用于投影。")
         btn_load_mat.clicked.connect(self._on_load_mat_catalog)
         btn_synth = QPushButton("重置合成星表")
+        btn_synth.setToolTip("恢复内置 4000 颗合成星表（seed=0），用于快速测试。")
         btn_synth.clicked.connect(self._on_reset_synthetic_catalog)
-        btn_row_cat.addWidget(btn_load_mat)
-        btn_row_cat.addWidget(btn_synth)
-        cat_layout.addWidget(self.lbl_catalog)
-        cat_layout.addLayout(btn_row_cat)
-        left_layout.addWidget(cat_group)
+        btn_row.addWidget(btn_load_mat)
+        btn_row.addWidget(btn_synth)
+        layout.addWidget(self.lbl_catalog)
+        layout.addLayout(btn_row)
+        return group
 
-        # 2. 相机与序列运动参数
-        cam_group = QGroupBox("相机与序列运动")
-        cam_form = QFormLayout(cam_group)
-        self.spin_width = self._make_int_spin(64, 4096, 512)
-        self.spin_height = self._make_int_spin(64, 4096, 384)
-        self.spin_focal = self._make_double_spin(100.0, 10000.0, 1400.0, 1)
-        self.spin_psf = self._make_double_spin(0.2, 5.0, 0.70, 2, step=0.05)
-        self.spin_frames = self._make_int_spin(1, 200, 10)
-        self.spin_dt = self._make_double_spin(0.01, 10.0, 0.40, 2, step=0.05)
-        self.spin_wx = self._make_double_spin(-30.0, 30.0, 0.10, 4, step=0.02)
-        self.spin_wy = self._make_double_spin(-30.0, 30.0, -0.05, 4, step=0.02)
-        self.spin_wz = self._make_double_spin(-30.0, 30.0, 0.01, 4, step=0.01)
+    def _build_camera_group(self) -> QGroupBox:
+        group = QGroupBox("相机参数")
+        form = QFormLayout(group)
+        self.spin_width = self._make_int_spin(
+            64, 4096, 512,
+            tooltip="图像宽度 W [px]。决定水平视场与可容纳的星点数，并与高度共同决定导出 TIFF 尺寸。",
+        )
+        self.spin_height = self._make_int_spin(
+            64, 4096, 384,
+            tooltip="图像高度 H [px]。决定垂直视场与导出 TIFF 尺寸。",
+        )
+        self.spin_focal = self._make_double_spin(
+            100.0, 10000.0, 1400.0, 1,
+            tooltip="有效焦距 [px]（以像素为单位）。焦距越大视场越小、星点位移越大、投影比例越高。",
+        )
+        self.spin_psf = self._make_double_spin(
+            0.2, 5.0, 0.70, 2, step=0.05,
+            tooltip="高斯 PSF 标准差 σ [px]。σ 越大星点越扩散、峰值越低（总通量不变），同时影响峰值 SNR 与匹配滤波 SNR。",
+        )
+        form.addRow("图像宽 W [px]:", self.spin_width)
+        form.addRow("图像高 H [px]:", self.spin_height)
+        form.addRow("焦距 [px]:", self.spin_focal)
+        form.addRow("PSF σ [px]:", self.spin_psf)
+        return group
+
+    def _build_motion_group(self) -> QGroupBox:
+        group = QGroupBox("序列与运动")
+        form = QFormLayout(group)
+        self.spin_frames = self._make_int_spin(
+            1, 200, 10,
+            tooltip="序列总帧数 K（1~200）。帧数越多，导出 TIFF 体积与渲染时间越大。",
+        )
+        self.spin_dt = self._make_double_spin(
+            0.01, 10.0, 0.40, 2, step=0.05,
+            tooltip="相邻帧时间间隔 Δt [s]，用于对角速度积分得到帧间姿态变化；它不是单帧曝光时间。",
+        )
+        self.spin_wx = self._make_double_spin(
+            -30.0, 30.0, 0.10, 4, step=0.02,
+            tooltip="相机系绕 X 轴角速度 ωx [deg/s]。与 Δt 相乘得到每帧旋转，方向遵循右手系。",
+        )
+        self.spin_wy = self._make_double_spin(
+            -30.0, 30.0, -0.05, 4, step=0.02,
+            tooltip="相机系绕 Y 轴角速度 ωy [deg/s]。与 Δt 相乘得到每帧旋转。",
+        )
+        self.spin_wz = self._make_double_spin(
+            -30.0, 30.0, 0.01, 4, step=0.01,
+            tooltip="绕相机光轴 Z 的滚转角速度 ωz [deg/s]，表现为星图整体旋转。",
+        )
         self.chk_zero_motion = QCheckBox("静止视场 (三轴角速度置 0)")
+        self.chk_zero_motion.setToolTip(
+            "勾选后强制三轴角速度为 0，星场静止；噪声、抖动等随机效应仍然保留。"
+        )
         self.chk_zero_motion.toggled.connect(self._on_zero_motion_toggled)
-        self.spin_seed = self._make_int_spin(0, 9999999, 2026)
+        self.spin_seed = self._make_int_spin(
+            0, 9999999, 2026,
+            tooltip="随机种子：控制噪声、抖动与随机初始姿态的可复现性。手动姿态模式下不改变初始指向，但仍影响噪声与抖动。",
+        )
+        form.addRow("序列帧数 K:", self.spin_frames)
+        form.addRow("帧间隔 Δt [s]:", self.spin_dt)
+        form.addRow("ωx (绕X) [deg/s]:", self.spin_wx)
+        form.addRow("ωy (绕Y) [deg/s]:", self.spin_wy)
+        form.addRow("ωz (绕Z滚转) [deg/s]:", self.spin_wz)
+        form.addRow(self.chk_zero_motion)
+        form.addRow("随机种子 Seed:", self.spin_seed)
+        return group
 
-        cam_form.addRow("图像宽 W [px]:", self.spin_width)
-        cam_form.addRow("图像高 H [px]:", self.spin_height)
-        cam_form.addRow("焦距 [px]:", self.spin_focal)
-        cam_form.addRow("PSF σ [px]:", self.spin_psf)
-        cam_form.addRow("序列帧数 K:", self.spin_frames)
-        cam_form.addRow("帧间隔 Δt [s]:", self.spin_dt)
-        cam_form.addRow("ωx (绕X) [deg/s]:", self.spin_wx)
-        cam_form.addRow("ωy (绕Y) [deg/s]:", self.spin_wy)
-        cam_form.addRow("ωz (绕Z滚转) [deg/s]:", self.spin_wz)
-        cam_form.addRow(self.chk_zero_motion)
-        cam_form.addRow("随机种子 Seed:", self.spin_seed)
-        left_layout.addWidget(cam_group)
-
-        # Initial attitude: independent of the subsequent angular velocity.
-        attitude_group = QGroupBox("初始姿态 / 光轴指向 (ICRF)")
-        attitude_form = QFormLayout(attitude_group)
+    def _build_attitude_group(self) -> QGroupBox:
+        group = QGroupBox("初始姿态 / 光轴指向 (ICRF)")
+        form = QFormLayout(group)
         self.cmb_attitude = QComboBox()
+        self.cmb_attitude.setToolTip(
+            "初始光轴姿态来源：随机姿态由随机种子决定；手动模式使用下方 RA/Dec/Roll。"
+        )
         self.cmb_attitude.addItem("随机姿态（由 Seed 决定）", "random")
         self.cmb_attitude.addItem("手动指定 RA / Dec / Roll", "manual")
-        self.spin_ra = self._make_double_spin(0.0, 360.0, 0.0, 6, step=1.0)
-        self.spin_dec = self._make_double_spin(-90.0, 90.0, 0.0, 6, step=1.0)
-        self.spin_roll = self._make_double_spin(-180.0, 180.0, 0.0, 6, step=1.0)
+        self.spin_ra = self._make_double_spin(
+            0.0, 360.0, 0.0, 6, step=1.0,
+            tooltip="初始光轴赤经 RA [°]（ICRF）。仅手动姿态模式生效，0~360° 循环。",
+        )
+        self.spin_dec = self._make_double_spin(
+            -90.0, 90.0, 0.0, 6, step=1.0,
+            tooltip="初始光轴赤纬 Dec [°]（ICRF），范围 -90°~+90°。",
+        )
+        self.spin_roll = self._make_double_spin(
+            -180.0, 180.0, 0.0, 6, step=1.0,
+            tooltip="初始滚转角 Roll [°]。Roll=0 时天北朝上、赤经增大方向朝左；正角使星图顺时针旋转。",
+        )
         self.spin_ra.setWrapping(True)
         self.spin_roll.setWrapping(True)
-        attitude_form.addRow("姿态模式:", self.cmb_attitude)
-        attitude_form.addRow("光轴赤经 RA [°]:", self.spin_ra)
-        attitude_form.addRow("光轴赤纬 Dec [°]:", self.spin_dec)
-        attitude_form.addRow("初始滚转 Roll [°]:", self.spin_roll)
+        form.addRow("姿态模式:", self.cmb_attitude)
+        form.addRow("光轴赤经 RA [°]:", self.spin_ra)
+        form.addRow("光轴赤纬 Dec [°]:", self.spin_dec)
+        form.addRow("初始滚转 Roll [°]:", self.spin_roll)
         hint_attitude = QLabel("Roll=0：天北朝上、赤经增大方向朝左；正角使星图顺时针旋转。")
         hint_attitude.setWordWrap(True)
-        attitude_form.addRow(hint_attitude)
+        form.addRow(hint_attitude)
         self.btn_reuse_attitude = QPushButton("采用预览首帧姿态")
+        self.btn_reuse_attitude.setToolTip(
+            "把当前预览首帧的真实 RA/Dec/Roll 复制到手动姿态参数；不会修改已生成的场景。"
+        )
         self.btn_reuse_attitude.setEnabled(False)
         self.btn_reuse_attitude.clicked.connect(self._reuse_initial_attitude)
-        attitude_form.addRow(self.btn_reuse_attitude)
+        form.addRow(self.btn_reuse_attitude)
         self.cmb_attitude.currentIndexChanged.connect(self._on_attitude_changed)
         self._on_attitude_changed()
-        left_layout.addWidget(attitude_group)
+        return group
 
-        # 3. 光度与噪声参数
-        photo_group = QGroupBox("光度、背景与噪声")
-        photo_form = QFormLayout(photo_group)
-        self.spin_mag_limit = self._make_double_spin(1.0, 12.0, 6.5, 2, step=0.25)
-        self.spin_flux0 = self._make_double_spin(1.0, 1e7, SimConfig().flux_mag0_dn, 2, step=100.0)
-        self.spin_bg = self._make_double_spin(0.0, 30000.0, 1200.0, 1, step=100.0)
-        self.spin_grad_x = self._make_double_spin(-5.0, 5.0, 0.05, 3, step=0.01)
-        self.spin_grad_y = self._make_double_spin(-5.0, 5.0, 0.08, 3, step=0.01)
-        self.spin_sigma0 = self._make_double_spin(0.5, 500.0, 20.0, 2, step=1.0)
-        self.spin_jitter = self._make_double_spin(0.0, 5.0, 0.0, 2, step=0.05)
-
-        photo_form.addRow("极限星等上限:", self.spin_mag_limit)
-        photo_form.addRow("0 等星通量 [DN]:", self.spin_flux0)
-        photo_form.addRow("背景直流 [DN]:", self.spin_bg)
-        photo_form.addRow("背景梯度 X [DN/px]:", self.spin_grad_x)
-        photo_form.addRow("背景梯度 Y [DN/px]:", self.spin_grad_y)
-        photo_form.addRow("噪声标准差 σ0 [DN]:", self.spin_sigma0)
-        photo_form.addRow("帧间抖动 σ [px]:", self.spin_jitter)
+    def _build_photometry_group(self) -> QGroupBox:
+        group = QGroupBox("光度、背景与噪声")
+        form = QFormLayout(group)
+        self.spin_mag_limit = self._make_double_spin(
+            1.0, 12.0, 6.5, 2, step=0.25,
+            tooltip="星表星等筛选上限：只决定参与仿真的最暗星等，不是检测极限。实际检测能力还取决于 0 等星通量、PSF、背景与噪声。",
+        )
+        self.spin_flux0 = self._make_double_spin(
+            1.0, 1e7, SimConfig().flux_mag0_dn, 2, step=100.0,
+            tooltip="星等 0 的恒星在传感器上叠加的总通量 [DN]；其他星按 10^(-0.4·m) 缩放。仅星表物理光度模式使用。",
+        )
+        self.spin_bg = self._make_double_spin(
+            0.0, 30000.0, 1200.0, 1, step=100.0,
+            tooltip="每像素均匀背景直流 [DN]，不含随机散粒噪声。背景越高，星点相对对比度越低。",
+        )
+        self.spin_grad_x = self._make_double_spin(
+            -5.0, 5.0, 0.05, 3, step=0.01,
+            tooltip="背景沿 X 方向的线性梯度 [DN/px]，模拟渐晕或杂散光；只改变背景，不增加噪声。",
+        )
+        self.spin_grad_y = self._make_double_spin(
+            -5.0, 5.0, 0.08, 3, step=0.01,
+            tooltip="背景沿 Y 方向的线性梯度 [DN/px]，模拟渐晕或杂散光；只改变背景，不增加噪声。",
+        )
+        self.spin_sigma0 = self._make_double_spin(
+            0.5, 500.0, 20.0, 2, step=1.0,
+            tooltip="每像素背景噪声标准差 σ0 [DN]（读出/暗电流等）。它是峰值 SNR 与匹配滤波 SNR 的分母。",
+        )
+        self.spin_jitter = self._make_double_spin(
+            0.0, 5.0, 0.0, 2, step=0.05,
+            tooltip="每帧整体平移的高斯抖动标准差 [px]，模拟平台振动或指向抖动；0 表示关闭。",
+        )
+        form.addRow("极限星等上限:", self.spin_mag_limit)
+        form.addRow("0 等星通量 [DN]:", self.spin_flux0)
+        form.addRow("背景直流 [DN]:", self.spin_bg)
+        form.addRow("背景梯度 X [DN/px]:", self.spin_grad_x)
+        form.addRow("背景梯度 Y [DN/px]:", self.spin_grad_y)
+        form.addRow("噪声标准差 σ0 [DN]:", self.spin_sigma0)
+        form.addRow("帧间抖动 σ [px]:", self.spin_jitter)
         self.lbl_mag0_snr = QLabel()
         self.lbl_mag0_snr.setWordWrap(True)
-        photo_form.addRow("0 等星匹配 SNR:", self.lbl_mag0_snr)
+        self.lbl_mag0_snr.setToolTip(
+            "理想居中的 0 等星匹配滤波 SNR 估计 = 总通量 × PSF 中心归一化 / σ0。"
+            "它不是实际检测 SNR，也不含背景梯度；受控模式下不使用该通量。"
+        )
+        form.addRow("0 等星匹配 SNR:", self.lbl_mag0_snr)
         self.btn_flux75 = QPushButton("按当前 PSF / 噪声设为 SNR 75")
+        self.btn_flux75.setToolTip(
+            "按当前 PSF σ 与噪声 σ0 反算，使理想居中 0 等星匹配 SNR=75 的 0 等星通量。"
+        )
         self.btn_flux75.clicked.connect(self._set_flux_for_snr75)
-        photo_form.addRow(self.btn_flux75)
+        form.addRow(self.btn_flux75)
         for spin in (self.spin_flux0, self.spin_psf, self.spin_sigma0):
             spin.valueChanged.connect(self._update_mag0_snr)
         self._update_mag0_snr()
-        left_layout.addWidget(photo_group)
+        return group
 
-        snr_group = QGroupBox("光度模式 / 少星受控实验")
-        snr_form = QFormLayout(snr_group)
+    def _build_controlled_group(self) -> QGroupBox:
+        group = QGroupBox("光度模式 / 少星受控实验")
+        form = QFormLayout(group)
         self.cmb_photometry = QComboBox()
+        self.cmb_photometry.setToolTip(
+            "星表物理相对光度：按星等缩放通量。受控峰值 SNR：直接指定孤立星居中无噪峰值/σ0，"
+            "用于少星实验；受控峰值 SNR 不是物理光度。"
+        )
         self.cmb_photometry.addItem("星表物理相对光度", "catalog")
         self.cmb_photometry.addItem("受控峰值 SNR（非物理光度）", "controlled")
-        self.spin_bright_count = self._make_int_spin(1, 30, 2)
-        self.spin_bright_snr = self._make_double_spin(0.1, 500, 12, 2, step=0.5)
-        self.spin_weak_min = self._make_double_spin(0, 100, 0.5, 2, step=0.1)
-        self.spin_weak_max = self._make_double_spin(0, 100, 1.5, 2, step=0.1)
-        snr_form.addRow("模式:", self.cmb_photometry)
-        snr_form.addRow("持续亮星数:", self.spin_bright_count)
-        snr_form.addRow("亮星居中峰值 SNR:", self.spin_bright_snr)
-        snr_form.addRow("弱星居中峰值 SNR 下限:", self.spin_weak_min)
-        snr_form.addRow("弱星居中峰值 SNR 上限:", self.spin_weak_max)
+        self.spin_bright_count = self._make_int_spin(
+            1, 30, 2,
+            tooltip="受控模式中整段轨迹持续可见、彼此分离的亮星数量（1~30）；可用星不足时渲染会报错。",
+        )
+        self.spin_bright_snr = self._make_double_spin(
+            0.1, 500, 12, 2, step=0.5,
+            tooltip="受控亮星在像素居中、无噪声时的峰值 SNR 目标（峰值通量/σ0）。它不是物理星等或总通量 SNR。",
+        )
+        self.spin_weak_min = self._make_double_spin(
+            0, 100, 0.5, 2, step=0.1,
+            tooltip="受控弱星目标峰值 SNR 下限（含端点），弱星按星等顺序分配通量。",
+        )
+        self.spin_weak_max = self._make_double_spin(
+            0, 100, 1.5, 2, step=0.1,
+            tooltip="受控弱星目标峰值 SNR 上限，必须小于亮星峰值 SNR。实际检测 SNR 会随亚像素位置和噪声变化。",
+        )
+        form.addRow("模式:", self.cmb_photometry)
+        form.addRow("持续亮星数:", self.spin_bright_count)
+        form.addRow("亮星居中峰值 SNR:", self.spin_bright_snr)
+        form.addRow("弱星居中峰值 SNR 下限:", self.spin_weak_min)
+        form.addRow("弱星居中峰值 SNR 上限:", self.spin_weak_max)
         hint = QLabel("保持星号、星等与运动几何；仅调整渲染通量。实际检测 SNR 不等于目标值。")
         hint.setWordWrap(True)
-        snr_form.addRow(hint)
+        hint.setToolTip(
+            "峰值 SNR = 单像素峰值/σ0；匹配滤波 SNR = 按 PSF 权重的积分信噪比；"
+            "旧 L2 SNR 是旧版场景缺少匹配 SNR 时的替代口径。受控峰值 SNR 不是物理光度。"
+        )
+        form.addRow(hint)
         self.cmb_photometry.currentIndexChanged.connect(self._on_photometry_changed)
         self._on_photometry_changed()
-        left_layout.addWidget(snr_group)
+        return group
 
-        # 4. 异常注入组
-        anom_group = QGroupBox("异常注入 (可选)")
-        anom_layout = QVBoxLayout(anom_group)
-        anom_form = QFormLayout()
+    def _build_anomaly_group(self) -> QGroupBox:
+        group = QGroupBox("异常注入 (可选)")
+        layout = QVBoxLayout(group)
+        form = QFormLayout()
         self.cmb_anom_kind = QComboBox()
+        self.cmb_anom_kind.setToolTip(
+            "异常类型：transient 瞬态点、streak 亮纹、star 持续亮星。"
+        )
         self.cmb_anom_kind.addItems(["transient", "streak", "star"])
-        self.spin_anom_x = self._make_double_spin(0.0, 4096.0, 120.0, 1)
-        self.spin_anom_y = self._make_double_spin(0.0, 4096.0, 100.0, 1)
-        self.spin_anom_snr = self._make_double_spin(1.0, 500.0, 20.0, 1)
-        self.spin_anom_frame = self._make_int_spin(0, 199, 0)
+        self.spin_anom_x = self._make_double_spin(
+            0.0, 4096.0, 120.0, 1,
+            tooltip="参考帧（第 0 帧）异常中心 X 坐标 [px]；persistent 时用于反投影到惯性方向。",
+        )
+        self.spin_anom_y = self._make_double_spin(
+            0.0, 4096.0, 100.0, 1,
+            tooltip="参考帧（第 0 帧）异常中心 Y 坐标 [px]；persistent 时用于反投影到惯性方向。",
+        )
+        self.spin_anom_snr = self._make_double_spin(
+            1.0, 500.0, 20.0, 1,
+            tooltip="异常亮度 z_snr：相对背景噪声 σ0 的峰值信噪比（峰值 DN = z_snr × σ0）。",
+        )
+        self.spin_anom_frame = self._make_int_spin(
+            0, 199, 0,
+            tooltip="异常出现的帧号（0-based）。persistent 或 star 类型会持续显示或随天空运动。",
+        )
         self.chk_anom_persist = QCheckBox("随天空持续运动 (persistent)")
-        anom_form.addRow("类型:", self.cmb_anom_kind)
-        anom_form.addRow("参考帧 X / Y:", self._pair_widget(self.spin_anom_x, self.spin_anom_y))
-        anom_form.addRow("信噪比 z_snr:", self.spin_anom_snr)
-        anom_form.addRow("出现帧号 (0-based):", self.spin_anom_frame)
-        anom_form.addRow(self.chk_anom_persist)
-        anom_layout.addLayout(anom_form)
+        self.chk_anom_persist.setToolTip(
+            "勾选后由参考位置反投影锁定惯性方向，异常随天空运动；否则固定在参考像素附近。"
+        )
+        form.addRow("类型:", self.cmb_anom_kind)
+        form.addRow("参考帧 X / Y:", self._pair_widget(self.spin_anom_x, self.spin_anom_y))
+        form.addRow("信噪比 z_snr:", self.spin_anom_snr)
+        form.addRow("出现帧号 (0-based):", self.spin_anom_frame)
+        form.addRow(self.chk_anom_persist)
+        layout.addLayout(form)
 
-        anom_btns = QHBoxLayout()
-        btn_add_anom = QPushButton("添加异常")
-        btn_add_anom.clicked.connect(self._on_add_anomaly)
-        btn_clear_anom = QPushButton("清空异常")
-        btn_clear_anom.clicked.connect(self._on_clear_anomalies)
-        anom_btns.addWidget(btn_add_anom)
-        anom_btns.addWidget(btn_clear_anom)
-        anom_layout.addLayout(anom_btns)
+        btn_row = QHBoxLayout()
+        self.btn_add_anomaly = QPushButton("添加异常")
+        self.btn_add_anomaly.setToolTip("把当前异常参数加入列表，下次生成预览时注入。")
+        self.btn_add_anomaly.clicked.connect(self._on_add_anomaly)
+        self.btn_clear_anomalies = QPushButton("清空异常")
+        self.btn_clear_anomalies.setToolTip("清空待注入异常列表；已生成预览中的异常需重新生成后才会消失。")
+        self.btn_clear_anomalies.clicked.connect(self._on_clear_anomalies)
+        btn_row.addWidget(self.btn_add_anomaly)
+        btn_row.addWidget(self.btn_clear_anomalies)
+        layout.addLayout(btn_row)
         self.lbl_anom_count = QLabel("当前异常数: 0")
-        anom_layout.addWidget(self.lbl_anom_count)
-        left_layout.addWidget(anom_group)
+        layout.addWidget(self.lbl_anom_count)
+        return group
 
-        # 5. 操作按钮
-        self.btn_generate = QPushButton("生成预览 (内存)")
+    def _build_action_bar(self) -> QWidget:
+        bar = QGroupBox("操作")
+        bar.setObjectName("action_bar")
+        layout = QVBoxLayout(bar)
+        layout.setSpacing(4)
+
+        self.btn_generate = QPushButton("生成预览")
         self.btn_generate.setMinimumHeight(36)
+        self.btn_generate.setToolTip("在内存中按当前参数渲染整段序列；不会自动写入磁盘。")
         self.btn_generate.clicked.connect(self._on_generate_preview)
 
-        self.btn_save = QPushButton("保存场景... (uint16 TIFF + JSON)")
+        self.btn_save = QPushButton("保存场景...")
         self.btn_save.setMinimumHeight(36)
         self.btn_save.setEnabled(False)
+        self.btn_save.setToolTip("通过保存对话框导出 uint16 TIFF 序列和 metadata.json。")
         self.btn_save.clicked.connect(self._on_save_scene)
 
         self.btn_load_scene = QPushButton("打开已保存场景...")
+        self.btn_load_scene.setToolTip("读取已有场景目录中的 metadata.json 与 TIFF 帧用于预览。")
         self.btn_load_scene.clicked.connect(self._on_open_saved_scene)
 
-        left_layout.addWidget(self.btn_generate)
-        left_layout.addWidget(self.btn_save)
-        left_layout.addWidget(self.btn_load_scene)
-        left_layout.addStretch(1)
+        layout.addWidget(self.btn_generate)
+        layout.addWidget(self.btn_save)
+        layout.addWidget(self.btn_load_scene)
+        return bar
 
-        # --- 中央：pyqtgraph 图像 + 直方图 + 帧控制 ---
+    def _connect_param_dirty_signals(self) -> None:
+        """只监听左侧参数 Tab，右侧显示开关不参与预览过期判断。"""
+        for spin in self.param_tabs.findChildren(QSpinBox):
+            spin.valueChanged.connect(self._mark_preview_dirty)
+        for spin in self.param_tabs.findChildren(QDoubleSpinBox):
+            spin.valueChanged.connect(self._mark_preview_dirty)
+        for combo in self.param_tabs.findChildren(QComboBox):
+            combo.currentIndexChanged.connect(self._mark_preview_dirty)
+        for check in self.param_tabs.findChildren(QCheckBox):
+            check.toggled.connect(self._mark_preview_dirty)
+
+    def _build_center_panel(self) -> QWidget:
         center_widget = QWidget()
         center_layout = QVBoxLayout(center_widget)
-        splitter.addWidget(center_widget)
+
+        status_row = QHBoxLayout()
+        self.lbl_preview_state = QLabel("尚未生成预览")
+        self.lbl_preview_state.setObjectName("preview_state")
+        status_row.addWidget(self.lbl_preview_state)
+        status_row.addStretch(1)
+        center_layout.addLayout(status_row)
 
         overlay_bar = QHBoxLayout()
         self.chk_show_stars = QCheckBox("显示真值星点")
@@ -315,44 +518,68 @@ class StarSimMainWindow(QMainWindow):
         frame_bar.addWidget(self.slider_frame, stretch=1)
         frame_bar.addWidget(self.lbl_frame_info)
         center_layout.addLayout(frame_bar)
+        return center_widget
 
-        # --- 右侧：当前帧星点明细表 ---
+    def _build_right_panel(self) -> QWidget:
         right_widget = QWidget()
         right_widget.setMinimumWidth(300)
         right_layout = QVBoxLayout(right_widget)
-        splitter.addWidget(right_widget)
 
         self.lbl_scene_summary = QLabel("尚未生成星图")
         self.lbl_scene_summary.setWordWrap(True)
+        self.lbl_scene_summary.setToolTip(
+            "峰值 SNR = 单像素峰值/σ0；匹配滤波 SNR = 按 PSF 权重的积分信噪比；"
+            "旧 L2 SNR 是旧版场景缺少匹配 SNR 时的替代口径。"
+        )
         right_layout.addWidget(self.lbl_scene_summary)
 
         self.star_table = QTableWidget(0, 6)
-        self.star_table.setHorizontalHeaderLabels(["星号", "星等", "X", "Y", "峰值 SNR*", "匹配 SNR"])
+        self.star_table.setHorizontalHeaderLabels(
+            ["星号", "星等", "X", "Y", "峰值 SNR*", "匹配 SNR"]
+        )
+        header_tips = {
+            4: "峰值 SNR：单像素峰值通量 / σ0（无噪声理想值），随亚像素位置变化；旧场景可能显示旧 L2 SNR。",
+            5: "匹配滤波 SNR：用 PSF 匹配滤波后的总信噪比。旧 L2 SNR 是旧版按 PSF L2 范数估计的口径，与峰值 SNR 不可直接比较。",
+        }
+        for col, tip in header_tips.items():
+            self.star_table.horizontalHeaderItem(col).setToolTip(tip)
         self.star_table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
         self.star_table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
         self.star_table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
         self.star_table.cellClicked.connect(self._on_star_row_clicked)
         right_layout.addWidget(self.star_table)
-
-        splitter.setSizes([350, 770, 320])
-        self.statusBar().showMessage("就绪：点击“生成预览”在内存中渲染星图序列")
+        return right_widget
 
     @staticmethod
-    def _make_int_spin(lo: int, hi: int, val: int) -> QSpinBox:
+    def _make_int_spin(
+        lo: int, hi: int, val: int, *, tooltip: str | None = None
+    ) -> QSpinBox:
         s = QSpinBox()
         s.setRange(lo, hi)
         s.setKeyboardTracking(True)
         s.setValue(val)
+        if tooltip:
+            s.setToolTip(tooltip)
         return s
 
     @staticmethod
-    def _make_double_spin(lo: float, hi: float, val: float, decimals: int, step: float = 1.0) -> QDoubleSpinBox:
+    def _make_double_spin(
+        lo: float,
+        hi: float,
+        val: float,
+        decimals: int,
+        step: float = 1.0,
+        *,
+        tooltip: str | None = None,
+    ) -> QDoubleSpinBox:
         s = QDoubleSpinBox()
         s.setRange(lo, hi)
         s.setDecimals(decimals)
         s.setSingleStep(step)
         s.setKeyboardTracking(True)
         s.setValue(val)
+        if tooltip:
+            s.setToolTip(tooltip)
         return s
 
     @staticmethod
@@ -364,6 +591,47 @@ class StarSimMainWindow(QMainWindow):
         lay.addWidget(w2)
         return box
 
+    # ------------------------------------------------------------------
+    # 预览状态
+    # ------------------------------------------------------------------
+    def _mark_preview_dirty(self, *_args) -> None:
+        if self._preview_dirty:
+            return
+        self._preview_dirty = True
+        if hasattr(self, "lbl_preview_state"):
+            self._update_preview_state_label()
+
+    def _update_preview_state_label(self) -> None:
+        if not hasattr(self, "lbl_preview_state"):
+            return
+        if self._scene is None:
+            text = "尚未生成预览"
+            style = "color: #666;"
+        elif self._preview_dirty:
+            text = "参数已修改，预览已过期，请重新生成"
+            style = "color: #ef6c00; font-weight: bold;"
+        else:
+            text = "预览与当前参数一致"
+            style = "color: #2e7d32;"
+        self.lbl_preview_state.setText(text)
+        self.lbl_preview_state.setStyleSheet(style)
+
+    def _confirm_save_stale_preview(self) -> bool:
+        if not self._preview_dirty:
+            return True
+        box = QMessageBox(self)
+        box.setWindowTitle("预览已过期")
+        box.setIcon(QMessageBox.Icon.Warning)
+        box.setText("当前预览不是由最新参数生成，仍要保存旧预览吗？")
+        box.setStandardButtons(
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No
+        )
+        box.setDefaultButton(QMessageBox.StandardButton.No)
+        return box.exec() == QMessageBox.StandardButton.Yes
+
+    # ------------------------------------------------------------------
+    # 交互回调
+    # ------------------------------------------------------------------
     def _on_zero_motion_toggled(self, checked: bool) -> None:
         for w in (self.spin_wx, self.spin_wy, self.spin_wz):
             w.setEnabled(not checked)
@@ -382,6 +650,7 @@ class StarSimMainWindow(QMainWindow):
             self._catalog = load_mat_catalog(path)
             self._catalog_source = f"MAT 星表: {Path(path).name}"
             self._refresh_catalog_label()
+            self._mark_preview_dirty()
         except Exception as exc:
             QMessageBox.critical(self, "加载星表失败", str(exc))
 
@@ -389,6 +658,7 @@ class StarSimMainWindow(QMainWindow):
         self._catalog = generate_synthetic_catalog(num_stars=4000, seed=0)
         self._catalog_source = "内置合成星表 (4000 颗)"
         self._refresh_catalog_label()
+        self._mark_preview_dirty()
 
     def _on_add_anomaly(self) -> None:
         spec = AnomalySpec(
@@ -400,10 +670,12 @@ class StarSimMainWindow(QMainWindow):
         )
         self._anomalies.append(spec)
         self.lbl_anom_count.setText(f"当前异常数: {len(self._anomalies)}")
+        self._mark_preview_dirty()
 
     def _on_clear_anomalies(self) -> None:
         self._anomalies.clear()
         self.lbl_anom_count.setText("当前异常数: 0")
+        self._mark_preview_dirty()
 
     def _on_attitude_changed(self, *_args) -> None:
         manual = self.cmb_attitude.currentData() == "manual"
@@ -484,6 +756,8 @@ class StarSimMainWindow(QMainWindow):
             return
         self.btn_load_scene.setEnabled(False)
         self.btn_generate.setEnabled(False)
+        self.btn_save.setEnabled(False)
+        self.param_tabs.setEnabled(False)
         self.statusBar().showMessage("正在后台渲染星图序列...")
 
         self._thread = QThread(self)
@@ -510,6 +784,8 @@ class StarSimMainWindow(QMainWindow):
         self._worker = None
         self.btn_generate.setEnabled(True)
         self.btn_load_scene.setEnabled(True)
+        self.btn_save.setEnabled(self._scene is not None)
+        self.param_tabs.setEnabled(True)
 
     def _on_sim_finished(self, scene: SimulatedScene) -> None:
         self._set_scene(scene)
@@ -534,6 +810,8 @@ class StarSimMainWindow(QMainWindow):
         self.highlight_scatter.clear()
         self._render_current_frame()
         self._auto_contrast()
+        self._preview_dirty = False
+        self._update_preview_state_label()
 
     def _auto_contrast(self) -> None:
         if self._scene is None:
@@ -636,7 +914,12 @@ class StarSimMainWindow(QMainWindow):
         self._populate_star_table(truth_k)
 
     def _populate_star_table(self, truth_k) -> None:
-        self.star_table.setHorizontalHeaderItem(4, QTableWidgetItem("旧 L2 SNR" if truth_k.snr_matched_approx is None else "峰值 SNR"))
+        header_item = QTableWidgetItem("旧 L2 SNR" if truth_k.snr_matched_approx is None else "峰值 SNR")
+        header_item.setToolTip(
+            "峰值 SNR：单像素峰值通量 / σ0（无噪声理想值），随亚像素位置变化。"
+            "旧场景缺少匹配滤波 SNR 时，此列显示旧 L2 SNR。"
+        )
+        self.star_table.setHorizontalHeaderItem(4, header_item)
         n = int(truth_k.star_ids.shape[0])
         self.star_table.setRowCount(n)
         for i in range(n):
@@ -672,6 +955,8 @@ class StarSimMainWindow(QMainWindow):
     def _on_save_scene(self) -> None:
         scene = self._scene
         if scene is None:
+            return
+        if not self._confirm_save_stale_preview():
             return
         dialog = SaveSceneDialog(self, scene=scene)
         if dialog.exec() != QDialog.DialogCode.Accepted:
