@@ -9,6 +9,9 @@ from dataclasses import dataclass, field
 import numpy as np
 
 
+VALID_MOTION_MODES = ("sensor_fixed", "sky_locked", "sky_drift")
+
+
 @dataclass(frozen=True)
 class CameraModel:
     """针孔 + 可选 Brown-Conrady (ep_eq) 畸变相机模型。"""
@@ -104,16 +107,57 @@ class StarCatalog:
 
 @dataclass(frozen=True)
 class AnomalySpec:
-    """可控异常注入描述（支持 transient / streak / star）。"""
+    """可控异常注入描述（支持 transient / streak / star 及三种运动模式）。"""
 
     kind: str                  # "transient" | "streak" | "star"
-    xy_ref: tuple[float, float] = (120.0, 100.0)  # 参考帧 (k=0) 像素位置 [x, y]
+    xy_ref: tuple[float, float] = (120.0, 100.0)  # 参考帧 (frame) 像素位置 [x, y]
     z_snr: float = 15.0        # 相对背景 sigma0 的信噪比强度
-    frame: int = 0             # 瞬态或单帧亮纹出现的帧号（0-based）
-    persistent: bool = False   # True 时由 xy_ref 反投影锁定惯性方向并随天空运动
+    frame: int = 0             # 起始/参考帧号（0-based）
+    persistent: bool = False   # 旧版兼容字段：True 时默认锁定惯性天空并全序列可见
     length_px: float = 14.0    # streak 长度 [px]
     width_px: float = 1.8      # streak 宽度 [px]
     angle_rad: float = 0.0     # streak 方向角 [rad]
+    duration_frames: int | None = None  # 持续帧数；None 按旧版兼容语义，<=0 表示从 frame 到末帧
+    motion_mode: str | None = None  # "sensor_fixed" | "sky_locked" | "sky_drift"
+    vx_px_s: float = 0.0       # sky_drift 模式下相对星空的 X 速度 [px/s]
+    vy_px_s: float = 0.0       # sky_drift 模式下相对星空的 Y 速度 [px/s]
+    psf_scale: float = 1.0     # transient/star PSF 缩放因子（<=0 表示单像素脉冲）
+    enabled: bool = True       # 是否启用该异常注入
+
+    @property
+    def legacy_all_frames(self) -> bool:
+        """旧版星点和持续亮纹的坐标锚定在第 0 帧。"""
+        return self.kind == "star" or (self.kind == "streak" and self.persistent)
+
+    def effective_motion_mode(self) -> str:
+        """返回生效的运动模式，兼容未显式指定 motion_mode 的旧版配置。"""
+        if self.motion_mode is not None:
+            if self.motion_mode not in VALID_MOTION_MODES:
+                raise ValueError(f"Unknown motion_mode: {self.motion_mode}")
+            return self.motion_mode
+        if self.legacy_all_frames:
+            return "sky_locked"
+        return "sensor_fixed"
+
+    def effective_duration_frames(self, total_frames: int) -> int:
+        """返回生效的持续帧数（至少为 0）。"""
+        if self.duration_frames is not None:
+            if self.duration_frames <= 0:
+                return max(0, total_frames - max(0, self.frame))
+            return int(self.duration_frames)
+        if self.legacy_all_frames:
+            return max(0, total_frames)
+        return 1
+
+    def is_active_at(self, frame_idx: int, total_frames: int) -> bool:
+        """判断异常在指定帧是否激活。"""
+        if not self.enabled:
+            return False
+        if self.duration_frames is None and self.legacy_all_frames:
+            return 0 <= frame_idx < total_frames
+        start = max(0, int(self.frame))
+        dur = self.effective_duration_frames(total_frames)
+        return start <= frame_idx < min(total_frames, start + dur)
 
     def to_dict(self) -> dict:
         return {
@@ -121,24 +165,39 @@ class AnomalySpec:
             "xy_ref": [float(self.xy_ref[0]), float(self.xy_ref[1])],
             "z_snr": float(self.z_snr),
             "frame": int(self.frame),
+            "duration_frames": None if self.duration_frames is None else int(self.duration_frames),
             "persistent": bool(self.persistent),
+            "motion_mode": self.motion_mode,
+            "vx_px_s": float(self.vx_px_s),
+            "vy_px_s": float(self.vy_px_s),
+            "psf_scale": float(self.psf_scale),
             "length_px": float(self.length_px),
             "width_px": float(self.width_px),
             "angle_rad": float(self.angle_rad),
+            "enabled": bool(self.enabled),
         }
 
     @classmethod
     def from_dict(cls, data: dict) -> "AnomalySpec":
+        raw_dur = data.get("duration_frames")
+        raw_mode = data.get("motion_mode")
         return cls(
             kind=str(data["kind"]),
             xy_ref=(float(data["xy_ref"][0]), float(data["xy_ref"][1])),
             z_snr=float(data.get("z_snr", 15.0)),
             frame=int(data.get("frame", 0)),
+            duration_frames=None if raw_dur is None else int(raw_dur),
             persistent=bool(data.get("persistent", False)),
+            motion_mode=None if raw_mode is None else str(raw_mode),
+            vx_px_s=float(data.get("vx_px_s", 0.0)),
+            vy_px_s=float(data.get("vy_px_s", 0.0)),
+            psf_scale=float(data.get("psf_scale", 1.0)),
             length_px=float(data.get("length_px", 14.0)),
             width_px=float(data.get("width_px", 1.8)),
             angle_rad=float(data.get("angle_rad", 0.0)),
+            enabled=bool(data.get("enabled", True)),
         )
+
 
 
 @dataclass(frozen=True)
@@ -348,6 +407,7 @@ class SimulatedScene:
     omega_cam_rad_s: np.ndarray            # (3,) float64
     stars_per_frame: list[FrameStarTruth]
     anomalies: list[AnomalySpec] = field(default_factory=list)
+    anomalies_per_frame: list[list[dict]] = field(default_factory=list)
 
     @property
     def num_frames(self) -> int:

@@ -32,6 +32,8 @@ $$h(j, i) = h_y(j; y_0, \sigma)\, h_x(i; x_0, \sigma)$$
    - 逐像素独立高斯白噪声 $\mathcal{N}(0, \sigma_0^2)$；
    - 可选帧间相机抖动 `jitter_sigma_px`。
 3. **可控异常注入（`AnomalySpec`）**：支持 `"transient"`、`"star"`、`"streak"`。
+   - `sensor_fixed` 保持像素位置，`sky_locked` 按参考帧姿态反投影并随星空运动，`sky_drift` 另加参考帧像面速度 `vx_px_s / vy_px_s`。天空模式下亮纹方向随投影旋转。
+   - `frame` 是零基起始帧和参考帧。`duration_frames` 为持续帧数，0 表示直到序列结束。`enabled=false` 停用该项。点异常的 `psf_scale` 缩放相机 PSF，0 表示单像素脉冲。亮度由 `z_snr` 和背景噪声标准差决定。
 4. **`uint16` 量化**：默认 `quantize_uint16=True`，输出 `np.uint16`。
 
 ## 5. 少星受控光度（独立实验模式）

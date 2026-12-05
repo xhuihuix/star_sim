@@ -43,6 +43,11 @@ def test_export_and_load_roundtrip() -> None:
         assert meta["inputs"]["image_dtype"] == "uint16"
 
         loaded = load_scene(out_dir)
+        assert loaded.anomalies_per_frame == scene.anomalies_per_frame
+        assert meta["ground_truth"]["anomalies_per_frame"] == scene.anomalies_per_frame
+        del meta["ground_truth"]["anomalies_per_frame"]
+        (out_dir / "metadata.json").write_text(json.dumps(meta), encoding="utf-8")
+        assert load_scene(out_dir).anomalies_per_frame == []
         assert loaded.images.dtype == np.uint16
         assert np.array_equal(loaded.images, scene.images)
         assert np.allclose(loaded.rel_rotations, scene.rel_rotations, atol=1e-12)

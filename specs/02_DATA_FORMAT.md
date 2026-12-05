@@ -101,3 +101,7 @@ scene_0001/
 `generator.sim_config` 新增 `attitude_mode`、`ra_deg`、`dec_deg`、`roll_deg`。`generator.initial_attitude_actual_deg` 记录由实际首帧 `ground_truth.R_true[0]` 反算的 `ra`、`dec`、`roll`（度），包括随机和显式 R0 情况；这些仅用于复现/评测，不是识别算法可用输入。旧场景没有新字段时仍按旧矩阵读取，缺失姿态配置默认 random；原有已记录通量保持不变，完全缺失通量字段时使用新默认 4000。schema_version 保持 1.0。
 
 星表模式允许 `sigma0_dn=0` 生成无噪声图像。此时两种 SNR 均无有限定义，在 JSON 中记录为 `null`，读取后为浮点 NaN。受控模式要求噪声标准差大于零。
+
+### 异常逐帧真值
+
+`ground_truth.anomalies` 保存异常定义。`anomalies_per_frame[k]` 列出第 k 帧处于启用时间范围的异常，`anomaly_idx` 对应定义列表的零基下标。`xy_true_px` 为投影中心坐标，目标位于相机后方时为 `null`。`on_sensor` 表示中心位于传感器范围内。亮纹还记录当帧的 `angle_rad`、`length_px` 和 `width_px`。旧场景可省略逐帧真值字段。

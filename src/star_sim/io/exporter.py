@@ -94,6 +94,7 @@ def export_scene(scene: SimulatedScene, output_dir: str | Path) -> Path:
             "R_true": scene.R_true.tolist(),
             "stars_per_frame": [s.to_records() for s in scene.stars_per_frame],
             "anomalies": [a.to_dict() for a in scene.anomalies],
+            "anomalies_per_frame": scene.anomalies_per_frame,
         },
     }
 
@@ -252,4 +253,5 @@ def load_scene(scene_dir: str | Path) -> SimulatedScene:
         omega_cam_rad_s=omega,
         stars_per_frame=stars_per_frame,
         anomalies=anomalies,
+        anomalies_per_frame=gt.get("anomalies_per_frame", []),
     )
