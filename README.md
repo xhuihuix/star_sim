@@ -48,8 +48,8 @@ python scripts/launch_gui.py
 # 使用内置合成星表快速生成 3 组场景用于验证
 star-sim-batch --synthetic-stars 2500 --num-scenes 3 --output outputs/demo_dataset
 
-# 使用真实 HIP .mat 星表生成
-star-sim-batch --catalog path/to/hip_vmag7.5.mat --num-scenes 10 --output outputs/hip_dataset
+# 使用真实 HIP .scat 星表生成
+star-sim-batch --catalog path/to/hip_vmag7.5.scat --num-scenes 10 --output outputs/hip_dataset
 ```
 
 也可在源码目录中使用 `python scripts/run_batch_sim.py`，参数相同。
@@ -60,13 +60,17 @@ star-sim-batch --catalog path/to/hip_vmag7.5.mat --num-scenes 10 --output output
 python -m pytest -q
 ```
 
+真实数据测试默认从 `D:/codeProject/python/single_star_id/data/` 读取 HIP Johnson V 星表。可通过 `STAR_SIM_TEST_SCAT` 指定星表路径。若环境能导入 `single_star_id` 且存在同目录的 `.sidx`，测试会用仿真星点真值验证 Pyramid 匹配。角距库路径可通过 `STAR_SIM_TEST_SIDX` 指定。缺少本地数据时，相应集成测试会跳过。
+
 ## 少星对比场景
 
 受控模式按整段轨迹选择持续可见的恒星，每颗星的渲染通量跨帧固定。命令行指定的 SNR 以像素居中的孤立星为基准，逐帧实际峰值会随亚像素位置变化。天然少星天区、HIP 星号和搜索复现步骤见 [少星实验记录](records/2026-12-02_sparse_photometry.md)。
 
+历史实验的星号、星等和亮星计数对应 700–1100 nm 黑体星表。使用 Johnson V 星表时，请以新生成场景的真值为准。
+
 ```powershell
-python scripts/run_batch_sim.py --catalog "path/to/hip.mat" --num-scenes 1 --base-seed 18477 --mag-limit 7.5 --flux-mag0 4614.072919872823 --output outputs/natural2
-python scripts/run_batch_sim.py --catalog "path/to/hip.mat" --num-scenes 1 --base-seed 18477 --mag-limit 7.5 --photometry-mode controlled --bright-count 2 --bright-peak-snr 12 --weak-peak-snr-min 0.5 --weak-peak-snr-max 1.5 --output outputs/controlled2
+python scripts/run_batch_sim.py --catalog "path/to/hip.scat" --num-scenes 1 --base-seed 18477 --mag-limit 7.5 --flux-mag0 4614.072919872823 --output outputs/natural2
+python scripts/run_batch_sim.py --catalog "path/to/hip.scat" --num-scenes 1 --base-seed 18477 --mag-limit 7.5 --photometry-mode controlled --bright-count 2 --bright-peak-snr 12 --weak-peak-snr-min 0.5 --weak-peak-snr-max 1.5 --output outputs/controlled2
 ```
 
 ## 手动初始姿态与默认光度
@@ -78,7 +82,7 @@ python scripts/run_batch_sim.py --catalog "path/to/hip.mat" --num-scenes 1 --bas
 推荐使用真实 HIP 星表、512×384、焦距1400 px、极限星等7.5、4000 DN 的两亮星场景：
 
 ```powershell
-python scripts/run_batch_sim.py --catalog "path/to/hip.mat" --num-scenes 1 --base-seed 18477 --attitude-deg 194.208728 -24.547475 -67.066701 --mag-limit 7.5 --output outputs/manual_sparse2
+python scripts/run_batch_sim.py --catalog "path/to/hip.scat" --num-scenes 1 --base-seed 18477 --attitude-deg 194.208728 -24.547475 -67.066701 --mag-limit 7.5 --output outputs/manual_sparse2
 ```
 
 GUI 中「0 等星匹配 SNR」为实时估计；可点击「按当前 PSF / 噪声设为 SNR 75」重算通量。旧场景中已记录的实际通量与姿态矩阵不会被修改。进一步说明见 `records/2026-12-03_manual_attitude.md`。

@@ -33,7 +33,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from star_sim.core.catalog import generate_synthetic_catalog, load_mat_catalog
+from star_sim.core.catalog import generate_synthetic_catalog, load_binary_catalog
 from star_sim.core.types import AnomalySpec, CameraModel, SimConfig, SimulatedScene, StarCatalog
 from star_sim.io import load_scene, replace_scene_directory
 from star_sim.core.psf import centered_psf_norm
@@ -296,13 +296,13 @@ class StarSimMainWindow(QMainWindow):
         self.lbl_catalog = QLabel()
         self.lbl_catalog.setWordWrap(True)
         btn_row = QHBoxLayout()
-        btn_load_mat = QPushButton("加载 .mat 星表")
-        btn_load_mat.setToolTip("从 .mat 文件加载 HIP 等星表；星号、星等与惯性方向将用于投影。")
-        btn_load_mat.clicked.connect(self._on_load_mat_catalog)
+        btn_load_catalog = QPushButton("加载 .scat 星表")
+        btn_load_catalog.setToolTip("从 .scat 文件加载 HIP 等星表；星号、星等与惯性方向将用于投影。")
+        btn_load_catalog.clicked.connect(self._on_load_catalog)
         btn_synth = QPushButton("重置合成星表")
         btn_synth.setToolTip("恢复内置 4000 颗合成星表（seed=0），用于快速测试。")
         btn_synth.clicked.connect(self._on_reset_synthetic_catalog)
-        btn_row.addWidget(btn_load_mat)
+        btn_row.addWidget(btn_load_catalog)
         btn_row.addWidget(btn_synth)
         layout.addWidget(self.lbl_catalog)
         layout.addLayout(btn_row)
@@ -877,9 +877,9 @@ class StarSimMainWindow(QMainWindow):
         if mark_dirty:
             self._mark_preview_dirty()
 
-    def _load_mat_catalog_from_path(self, path: str | Path, *, notify: bool) -> bool:
+    def _load_catalog_from_path(self, path: str | Path, *, notify: bool) -> bool:
         try:
-            catalog = load_mat_catalog(path)
+            catalog = load_binary_catalog(path)
         except Exception as exc:
             message = f"加载星表失败: {path}\n{exc}"
             if notify:
@@ -889,7 +889,7 @@ class StarSimMainWindow(QMainWindow):
             return False
         self._catalog = catalog
         self._catalog_path = str(path)
-        self._catalog_source = f"MAT 星表: {Path(path).name}"
+        self._catalog_source = f"SCAT 星表: {Path(path).name}"
         self._refresh_catalog_label()
         self._mark_preview_dirty()
         return True
@@ -909,14 +909,14 @@ class StarSimMainWindow(QMainWindow):
             else:
                 self._show_status_message(message)
             return
-        if not self._load_mat_catalog_from_path(path, notify=notify):
+        if not self._load_catalog_from_path(path, notify=notify):
             self._use_synthetic_catalog(mark_dirty=False)
 
-    def _on_load_mat_catalog(self) -> None:
-        path, _ = QFileDialog.getOpenFileName(self, "选择 HIP .mat 星表", "", "MAT Files (*.mat)")
+    def _on_load_catalog(self) -> None:
+        path, _ = QFileDialog.getOpenFileName(self, "选择 HIP .scat 星表", "", "SCAT Files (*.scat)")
         if not path:
             return
-        self._load_mat_catalog_from_path(path, notify=True)
+        self._load_catalog_from_path(path, notify=True)
 
     def _on_reset_synthetic_catalog(self) -> None:
         self._use_synthetic_catalog(mark_dirty=True)

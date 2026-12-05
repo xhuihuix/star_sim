@@ -85,7 +85,7 @@ def _snapshot() -> ParameterSnapshot:
         config=config,
         seed=4242,
         anomalies=anomalies,
-        catalog_path="C:/catalogs/hip.mat",
+        catalog_path="C:/catalogs/hip.scat",
         name="受控SNR",
     )
 
@@ -135,7 +135,7 @@ def test_preset_roundtrip_writes_utf8_json_and_adds_suffix(tmp_path: Path) -> No
     assert data["created_at"]
     assert data["camera"] == snapshot.camera.to_dict()
     assert data["sim_config"] == snapshot.config.to_dict()
-    assert data["catalog_path"] == "C:/catalogs/hip.mat"
+    assert data["catalog_path"] == "C:/catalogs/hip.scat"
 
     loaded = load_preset(saved)
     assert loaded.camera == snapshot.camera
@@ -273,7 +273,7 @@ def test_missing_catalog_falls_back_to_synthetic(tmp_path: Path, monkeypatch) ->
     )
     try:
         snapshot = _snapshot()
-        snapshot.catalog_path = str(tmp_path / "missing.mat")
+        snapshot.catalog_path = str(tmp_path / "missing.scat")
         window._apply_parameter_snapshot(snapshot, notify_catalog_missing=True)
         assert window._catalog_path == ""
         assert "内置合成星表" in window._catalog_source
@@ -283,36 +283,25 @@ def test_missing_catalog_falls_back_to_synthetic(tmp_path: Path, monkeypatch) ->
         _app().processEvents()
 
 
-def test_catalog_path_none_keeps_current_and_mat_path_is_loaded(tmp_path: Path) -> None:
-    import scipy.io
-
+def test_catalog_path_none_keeps_current_and_scat_path_is_loaded(
+    tmp_path: Path, scat_bytes: bytes
+) -> None:
     _app()
-    mat_path = tmp_path / "toy.mat"
-    scipy.io.savemat(
-        mat_path,
-        {
-            "catalog": {
-                "id": np.array([11, 22], dtype=np.int64),
-                "mag": np.array([1.0, 2.0], dtype=np.float64),
-                "dir_icrf": np.array(
-                    [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]], dtype=np.float64
-                ),
-            }
-        },
-    )
+    scat_path = tmp_path / "toy.scat"
+    scat_path.write_bytes(scat_bytes)
     window = main_window.StarSimMainWindow()
     try:
         snapshot = _snapshot()
-        snapshot.catalog_path = str(mat_path)
+        snapshot.catalog_path = str(scat_path)
         window._apply_parameter_snapshot(snapshot)
-        assert window._catalog_path == str(mat_path)
+        assert window._catalog_path == str(scat_path)
         assert window._catalog.ids.tolist() == [11, 22]
-        assert "MAT 星表" in window._catalog_source
+        assert "SCAT 星表" in window._catalog_source
 
         keep_catalog = _snapshot()
         keep_catalog.catalog_path = None
         window._apply_parameter_snapshot(keep_catalog)
-        assert window._catalog_path == str(mat_path)
+        assert window._catalog_path == str(scat_path)
         assert window._catalog.ids.tolist() == [11, 22]
     finally:
         window.close()

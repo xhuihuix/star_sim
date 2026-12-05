@@ -18,7 +18,7 @@ from star_sim import (
     CameraModel,
     SimConfig,
     export_scene,
-    load_mat_catalog,
+    load_binary_catalog,
     simulate_starfield,
 )
 
@@ -33,11 +33,11 @@ def match(xy, truth):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("catalog")
+    ap.add_argument("catalog", help="HIP .scat catalog")
     ap.add_argument("output")
     ap.add_argument("--export", action="store_true")
     a = ap.parse_args()
-    cat = load_mat_catalog(a.catalog)
+    cat = load_binary_catalog(a.catalog)
     out = Path(a.output)
     out.mkdir(parents=True, exist_ok=True)
     cases = [

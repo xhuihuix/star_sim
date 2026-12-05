@@ -25,7 +25,7 @@ class ParameterSnapshot:
     config: SimConfig
     seed: int = DEFAULT_SEED
     anomalies: list[AnomalySpec] = field(default_factory=list)
-    # None: 预设未指定星表；"": 内置合成星表；非空: .mat 星表路径。
+    # None: 预设未指定星表；"": 内置合成星表；非空: .scat 星表路径。
     catalog_path: str | None = None
     name: str = ""
     created_at: str = ""

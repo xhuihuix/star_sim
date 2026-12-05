@@ -6,15 +6,15 @@ import argparse
 import numpy as np
 from scipy.spatial import cKDTree
 
-from star_sim import CameraModel, SimConfig, load_mat_catalog, random_attitude
+from star_sim import CameraModel, SimConfig, load_binary_catalog, random_attitude
 from star_sim.core.camera import project_unit_rays
 from star_sim.core.psf import pixel_integrated_psf_2d
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("catalog", help="HIP .mat catalog")
-    cat = load_mat_catalog(parser.parse_args().catalog)
+    parser.add_argument("catalog", help="HIP .scat catalog")
+    cat = load_binary_catalog(parser.parse_args().catalog)
     m = cat.mags <= 7.5
     dirs = cat.dirs_icrf[m]
     mags = cat.mags[m]

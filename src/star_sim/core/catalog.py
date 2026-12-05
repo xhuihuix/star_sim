@@ -1,25 +1,110 @@
-"""星表加载（支持 HIP .mat 星表与合成星表生成）。"""
+"""加载 v1 二进制星表或生成合成星表。"""
 
 from __future__ import annotations
 
+import json
+import os
+import struct
+from math import prod
 from pathlib import Path
+
 import numpy as np
-import scipy.io
+
 from .types import StarCatalog
 
 
-def load_mat_catalog(path: str | Path) -> StarCatalog:
-    """加载 MATLAB 黑体星表（如 hip_vmag7.5_vi_blackbody_700_1100nm.mat），按星等升序返回。"""
-    mat = scipy.io.loadmat(str(path), squeeze_me=True, struct_as_record=False)
-    cat = mat["catalog"]
-    ids = np.asarray(cat.id, dtype=np.int64).ravel()
-    mags = np.asarray(cat.mag, dtype=np.float64).ravel()
-    dirs = np.asarray(cat.dir_icrf, dtype=np.float64)
+_PREFIX = struct.Struct("<8sQ")
+_ALIGNMENT = 64
+_DTYPES = {
+    "int32": np.dtype("<i4"),
+    "int64": np.dtype("<i8"),
+    "float32": np.dtype("<f4"),
+    "float64": np.dtype("<f8"),
+}
+_CATALOG_FIELDS = {"id": "int64", "mag": "float64", "dir_icrf": "float64"}
 
-    order = np.argsort(mags, kind="mergesort")
-    dirs_sorted = dirs[order]
-    dirs_sorted /= np.linalg.norm(dirs_sorted, axis=1, keepdims=True)
-    return StarCatalog(ids=ids[order], mags=mags[order], dirs_icrf=dirs_sorted)
+
+def _tensor_layout(
+    tensors: object, data_start: int, file_size: int
+) -> dict[str, tuple[np.dtype, tuple[int, ...], int, int]]:
+    if not isinstance(tensors, dict):
+        raise ValueError("Missing SCAT tensors")
+    layout = {}
+    spans = []
+    for name, spec in tensors.items():
+        if not isinstance(spec, dict):
+            raise ValueError(f"Invalid SCAT tensor descriptor: {name}")
+        dtype_name = spec.get("dtype")
+        if not isinstance(dtype_name, str) or dtype_name not in _DTYPES:
+            raise ValueError(f"Invalid SCAT tensor dtype: {name}")
+        dtype = _DTYPES[dtype_name]
+        shape = spec.get("shape")
+        if not isinstance(shape, list) or any(type(dim) is not int or dim < 0 for dim in shape):
+            raise ValueError(f"Invalid SCAT tensor shape: {name}")
+        offset, nbytes = spec.get("offset"), spec.get("nbytes")
+        if type(nbytes) is not int or nbytes != prod(shape) * dtype.itemsize:
+            raise ValueError(f"Invalid SCAT tensor nbytes: {name}")
+        if type(offset) is not int or offset < data_start or offset % _ALIGNMENT:
+            raise ValueError(f"Invalid SCAT tensor offset: {name}")
+        if offset + nbytes > file_size:
+            raise ValueError(f"Truncated SCAT tensor: {name}")
+        if nbytes:
+            spans.append((offset, offset + nbytes))
+        layout[name] = (dtype, tuple(shape), offset, nbytes)
+
+    end = data_start
+    for start, stop in sorted(spans):
+        if start < end:
+            raise ValueError("Overlapping SCAT tensors")
+        end = stop
+    if max((offset + nbytes for _, _, offset, nbytes in layout.values()), default=end) != file_size:
+        raise ValueError("SCAT file size does not match tensor layout")
+    return layout
+
+
+def load_binary_catalog(path: str | Path) -> StarCatalog:
+    """读取 .scat 星表，保留文件中的星等顺序和惯性方向。"""
+    with Path(path).open("rb") as file:
+        file_size = os.fstat(file.fileno()).st_size
+        prefix = file.read(_PREFIX.size)
+        if len(prefix) != _PREFIX.size:
+            raise ValueError("Truncated SCAT prefix")
+        magic, header_size = _PREFIX.unpack(prefix)
+        if magic != b"SCAT0001":
+            raise ValueError(f"Invalid SCAT magic: {magic!r}")
+        header_end = _PREFIX.size + header_size
+        if header_end > file_size:
+            raise ValueError("Truncated SCAT JSON header")
+        header = json.loads(file.read(header_size).decode("utf-8"))
+        if not isinstance(header, dict) or header.get("format") != "star_catalog":
+            raise ValueError("Invalid SCAT format")
+        if header.get("version", 1) != 1 or header.get("endianness", "little") != "little":
+            raise ValueError("Expected a v1 little-endian SCAT catalog")
+
+        data_start = (header_end + _ALIGNMENT - 1) // _ALIGNMENT * _ALIGNMENT
+        layout = _tensor_layout(header.get("tensors"), data_start, file_size)
+        for name, dtype in _CATALOG_FIELDS.items():
+            if name not in layout or layout[name][0] != _DTYPES[dtype]:
+                raise ValueError(f"Missing SCAT tensor or incorrect dtype: {name}")
+
+        id_shape = layout["id"][1]
+        if (
+            len(id_shape) != 1
+            or layout["mag"][1] != id_shape
+            or layout["dir_icrf"][1] != (*id_shape, 3)
+        ):
+            raise ValueError("Invalid SCAT star catalog tensor shapes")
+
+        arrays = {}
+        for name in _CATALOG_FIELDS:
+            dtype, shape, offset, nbytes = layout[name]
+            file.seek(offset)
+            data = bytearray(nbytes)
+            if file.readinto(data) != nbytes:
+                raise ValueError(f"Truncated SCAT tensor: {name}")
+            arrays[name] = np.frombuffer(data, dtype=dtype).reshape(shape)
+
+    return StarCatalog(ids=arrays["id"], mags=arrays["mag"], dirs_icrf=arrays["dir_icrf"])
 
 
 def generate_synthetic_catalog(

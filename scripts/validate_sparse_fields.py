@@ -10,7 +10,7 @@ from star_sim import (
     CameraModel,
     SimConfig,
     integrate_attitude,
-    load_mat_catalog,
+    load_binary_catalog,
     random_attitude,
 )
 from star_sim.core.camera import project_unit_rays
@@ -19,8 +19,8 @@ from star_sim.core.psf import pixel_integrated_psf_1d
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("catalog", help="HIP .mat catalog")
-    cat = load_mat_catalog(parser.parse_args().catalog)
+    parser.add_argument("catalog", help="HIP .scat catalog")
+    cat = load_binary_catalog(parser.parse_args().catalog)
     mask = cat.mags <= 7.5
     ds = cat.dirs_icrf[mask]
     ms = cat.mags[mask]

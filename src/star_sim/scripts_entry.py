@@ -14,14 +14,14 @@ from star_sim import (
     SimConfig,
     export_scene,
     generate_synthetic_catalog,
-    load_mat_catalog,
+    load_binary_catalog,
     simulate_starfield,
 )
 
 
 def batch_main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--catalog", type=str, default=None, help="HIP .mat 星表路径；不指定则使用合成星表")
+    parser.add_argument("--catalog", type=str, default=None, help="HIP .scat 星表路径；不指定则使用合成星表")
     parser.add_argument("--synthetic-stars", type=int, default=4000, help="合成星表星数")
     parser.add_argument("--num-scenes", type=int, default=3, help="生成场景数量")
     parser.add_argument("--base-seed", type=int, default=2026, help="起始随机种子")
@@ -50,7 +50,7 @@ def batch_main() -> None:
     args = parser.parse_args()
 
     if args.catalog is not None:
-        catalog = load_mat_catalog(args.catalog)
+        catalog = load_binary_catalog(args.catalog)
     else:
         catalog = generate_synthetic_catalog(num_stars=args.synthetic_stars, seed=0)
 

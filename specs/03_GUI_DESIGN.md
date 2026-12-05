@@ -9,7 +9,7 @@
 ## 2. 核心界面布局与功能
 
 1. **左侧参数面板（`QTabWidget`，每个 Tab 独立滚动）**：
-   - **基础**：星表数据源（加载 `.mat` 星表或生成内置合成星表用于快速测试）+ 相机参数（宽、高、焦距 px、PSF $\sigma$）；
+   - **基础**：星表数据源（加载 `.scat` 星表或生成内置合成星表用于快速测试）+ 相机参数（宽、高、焦距 px、PSF $\sigma$）；
    - **运动与姿态**：序列与运动（帧数 $K$、帧间隔 $\Delta t$、**相机系三轴角速度 $\omega_x, \omega_y, \omega_z$ [deg/s]**、随机种子、静止开关）+ 初始姿态（RA/Dec/Roll、姿态模式、复用首帧姿态）；
    - **光度噪声**：光度、背景与噪声（极限星等、0 等星通量、背景直流、梯度、噪声 $\sigma_0$、帧间抖动、0 等星匹配 SNR、SNR=75 按钮）+ 光度模式与少星受控参数；
    - **异常注入**：异常类型、参考 XY、$z_{\rm SNR}$、出现帧号、`persistent`、添加/清空与当前计数。
@@ -67,7 +67,7 @@
 ### 参数持久化与预设
 
 - **参数快照**：`gui/param_store.py` 定义 `ParameterSnapshot`（相机、`SimConfig`、seed、异常列表、星表路径）以及 `to_dict/from_dict`、`save_preset/load_preset`。JSON 顶层为 `schema_version/name/created_at/camera/sim_config/seed/anomalies/catalog_path`，UTF-8、`ensure_ascii=False`、缩进 2 空格；预设写入使用临时文件替换，避免半写文件。
-- **星表路径语义**：`null` 表示预设未指定星表（保持当前星表）；`""` 表示内置合成星表；非空字符串为 `.mat` 路径。路径不存在时回退到合成星表：启动恢复用状态栏提示，手动加载预设弹窗提示。
+- **星表路径语义**：`null` 表示预设未指定星表（保持当前星表）；`""` 表示内置合成星表；非空字符串为 `.scat` 路径。路径不存在时回退到合成星表：启动恢复用状态栏提示，手动加载预设弹窗提示。
 - **菜单**：「参数」菜单提供加载/保存参数预设、恢复默认参数，以及启动行为（每次询问 / 上次参数 / 默认参数）。预设默认目录为项目下 `presets/`，保存时自动创建，并通过 `QSettings` 记住 `presets/last_dir`。后台渲染期间参数菜单与参数 Tab 一同禁用，避免渲染中加载预设。
 - **默认参数**：512×384、焦距 1400 px、PSF σ=0.70、10 帧、Δt=0.4 s、ω=(0.10, -0.05, 0.01) deg/s、极限星等 6.5、0 等星通量 4000 DN、背景 1200 DN、σ0=20 DN、星表物理光度、随机姿态、seed 2026、无异常、内置合成星表。
 - **QSettings（`StarSim/StarSim`）键**：`ui/window_geometry`、`ui/splitter_sizes`、`ui/current_tab`、`params/last`、`catalog/last_path`、`presets/last_dir`、`startup/mode`。仅当主窗口显式注入 `QSettings` 时读写；测试中不传即不污染真实用户设置。
