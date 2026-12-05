@@ -8,8 +8,8 @@ from pathlib import Path
 
 import numpy as np
 import pyqtgraph as pg
-from PySide6.QtCore import QEvent, QSettings, Qt, QThread, QTimer, QUrl
-from PySide6.QtGui import QAction, QActionGroup, QDesktopServices
+from PySide6.QtCore import QEvent, QSettings, QSize, Qt, QThread, QTimer, QUrl
+from PySide6.QtGui import QAction, QActionGroup, QDesktopServices, QShortcut
 from PySide6.QtWidgets import (
     QAbstractSpinBox,
     QCheckBox,
@@ -20,8 +20,9 @@ from PySide6.QtWidgets import (
     QFormLayout,
     QGroupBox,
     QHBoxLayout,
-    QHeaderView,
     QLabel,
+    QListWidget,
+    QListWidgetItem,
     QMainWindow,
     QMessageBox,
     QPushButton,
@@ -31,8 +32,7 @@ from PySide6.QtWidgets import (
     QSpinBox,
     QSplitter,
     QTabWidget,
-    QTableWidget,
-    QTableWidgetItem,
+    QStackedWidget,
     QVBoxLayout,
     QWidget,
 )
@@ -65,6 +65,12 @@ from .workers import SimulationWorker
 
 _EMPTY_CURSOR_READOUT = "x=—, y=— | DN=—"
 _STATUS_MESSAGE_MS = 5000
+_ANOMALY_KINDS = {"transient": "瞬态点", "streak": "拖尾", "star": "星点"}
+_ANOMALY_MOTIONS = {
+    "sensor_fixed": "像面固定",
+    "sky_locked": "锁定星空",
+    "sky_drift": "相对星空自主运动",
+}
 
 
 class StarSimMainWindow(QMainWindow):
@@ -85,7 +91,8 @@ class StarSimMainWindow(QMainWindow):
         self._anomalies: list[AnomalySpec] = []
         self._selected_anom_row: int = -1
         self._loading_anom_form: bool = False
-        self._updating_anom_table: bool = False
+        self._editing_anom_row: int | None = None
+        self._anom_draft_baseline: dict | None = None
         self._thread: QThread | None = None
         self._worker: SimulationWorker | None = None
         self._text_items: list[pg.TextItem] = []
@@ -255,7 +262,8 @@ class StarSimMainWindow(QMainWindow):
         self._add_tab("基础", self._build_basic_tab(), "tab_basic")
         self._add_tab("运动与姿态", self._build_motion_tab(), "tab_motion")
         self._add_tab("光度噪声", self._build_photometry_tab(), "tab_photometry")
-        self._add_tab("异常注入", self._build_anomaly_tab(), "tab_anomaly")
+        self.param_tabs.addTab(self._build_anomaly_tab(), "异常注入")
+        self.param_tabs.currentChanged.connect(self._on_anomaly_tab_changed)
         layout.addWidget(self.param_tabs, stretch=1)
 
         # 操作按钮固定在底部，永远不随参数页滚动。
@@ -295,7 +303,14 @@ class StarSimMainWindow(QMainWindow):
         )
 
     def _build_anomaly_tab(self) -> QWidget:
-        return self._new_tab_page(self._build_anomaly_group())
+        self.anom_pages = QStackedWidget()
+        self.anom_pages.setObjectName("tab_anomaly")
+        self.anom_list_page = self._build_anomaly_list()
+        self.anom_editor_page = self._build_anomaly_editor()
+        self.anom_pages.addWidget(self.anom_list_page)
+        self.anom_pages.addWidget(self.anom_editor_page)
+        self._refresh_anomaly_list()
+        return self.anom_pages
 
     def _build_catalog_group(self) -> QGroupBox:
         group = QGroupBox("星表数据源")
@@ -520,50 +535,85 @@ class StarSimMainWindow(QMainWindow):
         self._on_photometry_changed()
         return group
 
-    def _build_anomaly_group(self) -> QGroupBox:
-        anom_group = QGroupBox("异常注入与管理 (可选)")
-        anom_layout = QVBoxLayout(anom_group)
-        self.anom_form = QFormLayout()
+    def _build_anomaly_list(self) -> QWidget:
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        actions = QHBoxLayout()
+        self.btn_new_anom = QPushButton("新建异常")
+        self.btn_new_anom.clicked.connect(self._on_new_anomaly)
+        self.btn_clear_anomalies = QPushButton("清空全部")
+        self.btn_clear_anomalies.clicked.connect(self._on_clear_anomalies)
+        actions.addWidget(self.btn_new_anom)
+        actions.addStretch()
+        actions.addWidget(self.btn_clear_anomalies)
+        layout.addLayout(actions)
+
+        self.lbl_anom_count = QLabel()
+        layout.addWidget(self.lbl_anom_count)
+        self.anom_list = QListWidget()
+        self.anom_list.setAccessibleName("已配置异常")
+        self.anom_list.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.anom_list.viewport().installEventFilter(self)
+        self.anom_list.currentRowChanged.connect(self._on_anom_row_changed)
+        self.anom_list.itemActivated.connect(self._on_edit_anomaly)
+        layout.addWidget(self.anom_list, stretch=1)
+
+        actions = QHBoxLayout()
+        self.btn_edit_anom = QPushButton("编辑")
+        self.btn_edit_anom.clicked.connect(self._on_edit_anomaly)
+        self.btn_del_anom = QPushButton("删除选中")
+        self.btn_del_anom.clicked.connect(self._on_delete_anomaly)
+        actions.addWidget(self.btn_edit_anom)
+        actions.addWidget(self.btn_del_anom)
+        actions.addStretch()
+        layout.addLayout(actions)
+        return page
+
+    def _build_anomaly_editor(self) -> QWidget:
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        self.lbl_anom_editor_title = QLabel()
+        layout.addWidget(self.lbl_anom_editor_title)
+
+        self.anom_editor_scroll = QScrollArea()
+        self.anom_editor_scroll.setWidgetResizable(True)
+        form_widget = QWidget()
+        self.anom_form = QFormLayout(form_widget)
+        self.anom_form.setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapLongRows)
+        self.anom_form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.AllNonFixedFieldsGrow)
+        self.anom_editor_scroll.setWidget(form_widget)
+        layout.addWidget(self.anom_editor_scroll, stretch=1)
 
         self.cmb_anom_kind = QComboBox()
         self.cmb_anom_kind.setToolTip("异常形态：瞬态点、拖尾或星点。")
-        self.cmb_anom_kind.addItems(["transient", "streak", "star"])
-        self.cmb_anom_kind.currentTextChanged.connect(self._on_anom_kind_changed)
+        for kind, label in _ANOMALY_KINDS.items():
+            self.cmb_anom_kind.addItem(label, kind)
+        self.cmb_anom_kind.currentIndexChanged.connect(self._on_anom_kind_changed)
 
         self.cmb_anom_motion = QComboBox()
         self.cmb_anom_motion.setToolTip("选择异常相对像面或星空的运动方式。")
-        self.cmb_anom_motion.addItem("像面固定 (sensor_fixed)", "sensor_fixed")
-        self.cmb_anom_motion.addItem("随星空锁定 (sky_locked)", "sky_locked")
-        self.cmb_anom_motion.addItem("相对星空自主运动 (sky_drift)", "sky_drift")
+        for mode, label in _ANOMALY_MOTIONS.items():
+            self.cmb_anom_motion.addItem(label, mode)
         self.cmb_anom_motion.currentIndexChanged.connect(self._update_anom_form_visibility)
 
         self.spin_anom_x = self._make_double_spin(0.0, 4096.0, 120.0, 1, tooltip="参考帧的水平像素坐标。")
         self.spin_anom_y = self._make_double_spin(0.0, 4096.0, 100.0, 1, tooltip="参考帧的垂直像素坐标。")
-        self.btn_pick_anom = QPushButton("画布拾取")
+        xy_box = self._pair_widget(self.spin_anom_x, self.spin_anom_y)
+        self.btn_pick_anom = QPushButton("在当前帧拾取")
         self.btn_pick_anom.setCheckable(True)
-        self.btn_pick_anom.setToolTip("开启后在右侧星图画布上点击即可填入坐标")
         self.btn_pick_anom.toggled.connect(self._on_pick_toggled)
-        xy_box = QWidget()
-        xy_lay = QHBoxLayout(xy_box)
-        xy_lay.setContentsMargins(0, 0, 0, 0)
-        xy_lay.addWidget(self.spin_anom_x)
-        xy_lay.addWidget(self.spin_anom_y)
-        xy_lay.addWidget(self.btn_pick_anom)
+        self._cancel_anom_pick = QShortcut("Escape", self)
+        self._cancel_anom_pick.setEnabled(False)
+        self._cancel_anom_pick.activated.connect(lambda: self.btn_pick_anom.setChecked(False))
 
         self.spin_anom_snr = self._make_double_spin(1.0, 500.0, 20.0, 1, step=2.0, tooltip="以背景噪声 σ 为单位设置异常亮度。")
 
         self.spin_anom_frame = self._make_int_spin(0, 199, 0, tooltip="起始帧也是坐标和方向的参考帧，从 0 开始。")
-        btn_curr_frame = QPushButton("当前帧")
-        btn_curr_frame.setToolTip("将起始/参考帧设为当前预览帧号")
-        btn_curr_frame.clicked.connect(self._on_use_current_frame_for_anom)
-        frame_box = QWidget()
-        frame_lay = QHBoxLayout(frame_box)
-        frame_lay.setContentsMargins(0, 0, 0, 0)
-        frame_lay.addWidget(self.spin_anom_frame, stretch=1)
-        frame_lay.addWidget(btn_curr_frame)
-
-        self.spin_anom_duration = self._make_int_spin(0, 200, 1, tooltip="持续帧数，0 表示从起始帧到序列结束。")
-        self.spin_anom_duration.setSpecialValueText("0 (至末帧)")
+        self.spin_anom_duration = self._make_int_spin(1, 200, 1, tooltip="从起始帧起连续生效的帧数。")
+        self.chk_anom_to_end = QCheckBox("持续到末帧")
+        self.chk_anom_to_end.setToolTip("异常从起始帧持续到序列末帧。")
+        self.chk_anom_to_end.toggled.connect(self.spin_anom_duration.setDisabled)
+        duration_box = self._pair_widget(self.spin_anom_duration, self.chk_anom_to_end)
 
         self.spin_anom_vx = self._make_double_spin(-500.0, 500.0, 12.0, 2, step=1.0, tooltip="参考帧相对星空的水平速度 [px/s]。")
         self.spin_anom_vy = self._make_double_spin(-500.0, 500.0, 4.0, 2, step=1.0, tooltip="参考帧相对星空的垂直速度 [px/s]。")
@@ -575,52 +625,45 @@ class StarSimMainWindow(QMainWindow):
         self.spin_anom_width = self._make_double_spin(0.3, 50.0, 1.8, 2, step=0.2, tooltip="拖尾横向高斯轮廓的宽度（2σ）[px]。")
         self.spin_anom_angle_deg = self._make_double_spin(-180.0, 180.0, 0.0, 1, step=5.0, tooltip="参考帧内从 +X 朝 +Y 旋转的角度 [deg]。")
 
-        self.anom_form.addRow("类型:", self.cmb_anom_kind)
-        self.anom_form.addRow("运动模式:", self.cmb_anom_motion)
-        self.anom_form.addRow("参考帧 X / Y:", xy_box)
-        self.anom_form.addRow("信噪比 z_snr:", self.spin_anom_snr)
-        self.anom_form.addRow("起始/参考帧:", frame_box)
-        self.anom_form.addRow("持续帧数:", self.spin_anom_duration)
-        self.anom_form.addRow("自主速度 vx / vy [px/s]:", self.w_anom_vel)
-        self.anom_form.addRow("PSF 缩放 (0=单像素):", self.spin_anom_psf_scale)
-        self.anom_form.addRow("拖尾长度 [px]:", self.spin_anom_length)
-        self.anom_form.addRow("拖尾宽度 [px]:", self.spin_anom_width)
-        self.anom_form.addRow("拖尾角度 [deg]:", self.spin_anom_angle_deg)
-        anom_layout.addLayout(self.anom_form)
+        self.lbl_anom_frame_error = QLabel()
+        self.lbl_anom_xy_error = QLabel()
+        for label in (self.lbl_anom_frame_error, self.lbl_anom_xy_error):
+            label.setWordWrap(True)
+            label.setStyleSheet("color: #ef6c00;")
+            label.hide()
+        self.lbl_anom_pick_hint = QLabel()
+        self.lbl_anom_pick_hint.setWordWrap(True)
 
-        anom_btns = QHBoxLayout()
-        self.btn_add_anomaly = QPushButton("添加")
-        self.btn_add_anomaly.clicked.connect(self._on_add_anomaly)
-        self.btn_update_anom = QPushButton("更新选中")
-        self.btn_update_anom.setEnabled(False)
-        self.btn_update_anom.clicked.connect(self._on_update_anomaly)
-        self.btn_del_anom = QPushButton("删除选中")
-        self.btn_del_anom.setEnabled(False)
-        self.btn_del_anom.clicked.connect(self._on_delete_anomaly)
-        self.btn_clear_anomalies = QPushButton("清空")
-        self.btn_clear_anomalies.clicked.connect(self._on_clear_anomalies)
-        for b in (self.btn_add_anomaly, self.btn_update_anom, self.btn_del_anom, self.btn_clear_anomalies):
-            anom_btns.addWidget(b)
-        anom_layout.addLayout(anom_btns)
+        self.anom_form.addRow("类型", self.cmb_anom_kind)
+        self.anom_form.addRow("起始帧（从 0 开始）", self.spin_anom_frame)
+        self.anom_form.addRow(self.lbl_anom_frame_error)
+        self.anom_form.addRow("持续帧数", duration_box)
+        self.anom_form.addRow("参考 X / Y [px]", xy_box)
+        self.anom_form.addRow(self.lbl_anom_xy_error)
+        self.anom_form.addRow("", self.btn_pick_anom)
+        self.anom_form.addRow(self.lbl_anom_pick_hint)
+        self.anom_form.addRow("运动模式", self.cmb_anom_motion)
+        self.anom_form.addRow("速度 vx / vy [px/s]", self.w_anom_vel)
+        self.anom_form.addRow("SNR", self.spin_anom_snr)
+        self.anom_form.addRow("PSF 缩放", self.spin_anom_psf_scale)
+        self.anom_form.addRow("拖尾长度 [px]", self.spin_anom_length)
+        self.anom_form.addRow("拖尾宽度 [px]", self.spin_anom_width)
+        self.anom_form.addRow("拖尾角度 [°]", self.spin_anom_angle_deg)
 
-        self.lbl_anom_count = QLabel("当前异常数: 0")
-        anom_layout.addWidget(self.lbl_anom_count)
-
-        self.anom_table = QTableWidget(0, 6)
-        self.anom_table.setHorizontalHeaderLabels(["启用", "类型", "运动", "帧", "SNR", "参数"])
-        self.anom_table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
-        self.anom_table.horizontalHeader().setStretchLastSection(True)
-        self.anom_table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
-        self.anom_table.setSelectionMode(QTableWidget.SelectionMode.SingleSelection)
-        self.anom_table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
-        self.anom_table.setMinimumHeight(140)
-        self.anom_table.setMaximumHeight(220)
-        self.anom_table.currentCellChanged.connect(self._on_anom_row_changed)
-        self.anom_table.cellClicked.connect(self._on_anom_row_changed)
-        self.anom_table.itemChanged.connect(self._on_anom_item_changed)
-        anom_layout.addWidget(self.anom_table)
+        actions = QHBoxLayout()
+        self.btn_submit_anom = QPushButton()
+        self.btn_submit_anom.clicked.connect(self._submit_anomaly)
+        self.btn_cancel_anom = QPushButton("取消")
+        self.btn_cancel_anom.clicked.connect(self._close_anomaly_editor)
+        actions.addWidget(self.btn_submit_anom)
+        actions.addWidget(self.btn_cancel_anom)
+        layout.addLayout(actions)
         self._update_anom_form_visibility()
-        return anom_group
+        for spin in (self.spin_anom_frame, self.spin_anom_x, self.spin_anom_y):
+            spin.valueChanged.connect(self._validate_anomaly_position)
+        for spin in (self.spin_width, self.spin_height, self.spin_frames):
+            spin.valueChanged.connect(self._on_anomaly_geometry_changed)
+        return page
 
     def _build_action_bar(self) -> QWidget:
         bar = QGroupBox("操作")
@@ -662,14 +705,20 @@ class StarSimMainWindow(QMainWindow):
 
     def _connect_param_dirty_signals(self) -> None:
         """只监听左侧参数 Tab，右侧显示开关不参与预览过期判断。"""
-        for spin in self.param_tabs.findChildren(QSpinBox):
-            spin.valueChanged.connect(self._mark_preview_dirty)
-        for spin in self.param_tabs.findChildren(QDoubleSpinBox):
-            spin.valueChanged.connect(self._mark_preview_dirty)
-        for combo in self.param_tabs.findChildren(QComboBox):
-            combo.currentIndexChanged.connect(self._mark_preview_dirty)
-        for check in self.param_tabs.findChildren(QCheckBox):
-            check.toggled.connect(self._mark_preview_dirty)
+        controls = (
+            *self.param_tabs.findChildren(QAbstractSpinBox),
+            *self.param_tabs.findChildren(QComboBox),
+            *self.param_tabs.findChildren(QCheckBox),
+        )
+        for control in controls:
+            if self.anom_pages.isAncestorOf(control):
+                continue
+            if isinstance(control, QComboBox):
+                control.currentIndexChanged.connect(self._mark_preview_dirty)
+            elif isinstance(control, QCheckBox):
+                control.toggled.connect(self._mark_preview_dirty)
+            else:
+                control.valueChanged.connect(self._mark_preview_dirty)
 
     def _build_center_panel(self) -> QWidget:
         center_widget = QWidget()
@@ -883,7 +932,7 @@ class StarSimMainWindow(QMainWindow):
             return str(path)
 
     def _mark_preview_dirty(self, *_args) -> None:
-        if self._preview_dirty or self._loading_anom_form:
+        if self._preview_dirty:
             return
         self._preview_dirty = True
         if hasattr(self, "lbl_preview_state"):
@@ -904,6 +953,7 @@ class StarSimMainWindow(QMainWindow):
         self.lbl_preview_state.setText(text)
         self.lbl_preview_state.setStyleSheet(style)
         self._update_scene_status()
+        self._refresh_anomaly_pick()
 
     def _confirm_save_stale_preview(self) -> bool:
         if not self._preview_dirty:
@@ -983,219 +1033,318 @@ class StarSimMainWindow(QMainWindow):
     def _on_reset_synthetic_catalog(self) -> None:
         self._use_synthetic_catalog(mark_dirty=True)
 
-    def _set_form_row_visible(self, field_widget: QWidget, visible: bool) -> None:
-        field_widget.setVisible(visible)
-        lbl = self.anom_form.labelForField(field_widget)
-        if lbl is not None:
-            lbl.setVisible(visible)
-
     def _update_anom_form_visibility(self) -> None:
-        kind = self.cmb_anom_kind.currentText()
-        motion = self.cmb_anom_motion.currentData()
+        kind = self.cmb_anom_kind.currentData()
         is_streak = kind == "streak"
-        is_point = kind in ("transient", "star")
-        is_drift = motion == "sky_drift"
+        self.anom_form.setRowVisible(self.w_anom_vel, self.cmb_anom_motion.currentData() == "sky_drift")
+        self.anom_form.setRowVisible(self.spin_anom_psf_scale, not is_streak)
+        for spin in (self.spin_anom_length, self.spin_anom_width, self.spin_anom_angle_deg):
+            self.anom_form.setRowVisible(spin, is_streak)
 
-        self._set_form_row_visible(self.w_anom_vel, is_drift)
-        self._set_form_row_visible(self.spin_anom_psf_scale, is_point)
-        self._set_form_row_visible(self.spin_anom_length, is_streak)
-        self._set_form_row_visible(self.spin_anom_width, is_streak)
-        self._set_form_row_visible(self.spin_anom_angle_deg, is_streak)
-
-    def _on_anom_kind_changed(self, kind: str) -> None:
-        if not self._loading_anom_form:
-            if kind == "star":
-                idx = self.cmb_anom_motion.findData("sky_locked")
-                if idx >= 0:
-                    self.cmb_anom_motion.setCurrentIndex(idx)
-                self.spin_anom_duration.setValue(0)
-            elif kind == "transient":
-                idx = self.cmb_anom_motion.findData("sensor_fixed")
-                if idx >= 0:
-                    self.cmb_anom_motion.setCurrentIndex(idx)
-                self.spin_anom_duration.setValue(1)
-            elif kind == "streak":
-                idx = self.cmb_anom_motion.findData("sensor_fixed")
-                if idx >= 0:
-                    self.cmb_anom_motion.setCurrentIndex(idx)
-                self.spin_anom_duration.setValue(1)
+    def _on_anom_kind_changed(self, _index: int) -> None:
+        if not self._loading_anom_form and self._editing_anom_row is None:
+            is_star = self.cmb_anom_kind.currentData() == "star"
+            mode = "sky_locked" if is_star else "sensor_fixed"
+            self.cmb_anom_motion.setCurrentIndex(self.cmb_anom_motion.findData(mode))
+            self.chk_anom_to_end.setChecked(is_star)
+            self.spin_anom_duration.setValue(1)
         self._update_anom_form_visibility()
 
-    def _on_pick_toggled(self, checked: bool) -> None:
-        if checked:
-            self.statusBar().showMessage("拾取模式已开启：请在星图画布上左键点击目标像素位置")
+    def _on_anomaly_geometry_changed(self, *_args) -> None:
+        self._validate_anomaly_position()
+        self._refresh_anomaly_pick()
+        self._update_anomaly_summaries()
+
+    def _on_anomaly_tab_changed(self, _index: int) -> None:
+        if self.param_tabs.currentWidget() is not self.anom_pages:
+            self.btn_pick_anom.setChecked(False)
+
+    def _refresh_anomaly_pick(self) -> None:
+        if self._scene is None:
+            hint = "生成预览后，可在星图上拾取。"
+            enabled = False
+        elif (
+            (self._scene.camera.width, self._scene.camera.height)
+            != (self.spin_width.value(), self.spin_height.value())
+            or self._current_frame >= self.spin_frames.value()
+        ):
+            hint = "当前画幅或帧号与配置不匹配，请重新生成预览。"
+            enabled = False
         else:
-            self.statusBar().showMessage("已退出画布拾取模式")
+            hint = "拾取使用当前显示的旧预览。" if self._preview_dirty else ""
+            enabled = True
+        if not enabled:
+            self.btn_pick_anom.setChecked(False)
+        self.btn_pick_anom.setEnabled(enabled)
+        if self.btn_pick_anom.isChecked():
+            instruction = "左键点击图像填写参考帧和坐标，按 Esc 退出。"
+            hint = f"{hint} {instruction}".strip()
+        self.lbl_anom_pick_hint.setText(hint)
+        self.lbl_anom_pick_hint.setVisible(bool(hint))
+        self.btn_pick_anom.setToolTip(hint or "点击星图上的有效像素，同时填写参考帧和坐标。")
 
-    def _on_use_current_frame_for_anom(self) -> None:
-        self.spin_anom_frame.setValue(int(self._current_frame))
+    def _on_pick_toggled(self, checked: bool) -> None:
+        self._cancel_anom_pick.setEnabled(checked)
+        if checked:
+            self.btn_play.setChecked(False)
+        self._refresh_anomaly_pick()
 
-    def _build_anomaly_from_form(self, enabled: bool = True) -> AnomalySpec:
-        for spin in self.findChildren(QAbstractSpinBox):
-            spin.interpretText()
-        kind = self.cmb_anom_kind.currentText()
-        motion = str(self.cmb_anom_motion.currentData())
-        dur = int(self.spin_anom_duration.value())
-        return AnomalySpec(
-            kind=kind,
-            xy_ref=(float(self.spin_anom_x.value()), float(self.spin_anom_y.value())),
-            z_snr=float(self.spin_anom_snr.value()),
-            frame=int(self.spin_anom_frame.value()),
-            duration_frames=dur,
-            persistent=(motion != "sensor_fixed" and dur == 0),
-            motion_mode=motion,
-            vx_px_s=float(self.spin_anom_vx.value()) if motion == "sky_drift" else 0.0,
-            vy_px_s=float(self.spin_anom_vy.value()) if motion == "sky_drift" else 0.0,
-            psf_scale=float(self.spin_anom_psf_scale.value()),
-            length_px=float(self.spin_anom_length.value()),
-            width_px=float(self.spin_anom_width.value()),
-            angle_rad=float(np.deg2rad(self.spin_anom_angle_deg.value())),
-            enabled=enabled,
-        )
+    def _anomaly_form_values(self) -> dict:
+        return {
+            "kind": self.cmb_anom_kind.currentData(),
+            "frame": self.spin_anom_frame.value(),
+            "duration_frames": 0 if self.chk_anom_to_end.isChecked() else self.spin_anom_duration.value(),
+            "xy_ref": (self.spin_anom_x.value(), self.spin_anom_y.value()),
+            "motion_mode": self.cmb_anom_motion.currentData(),
+            "vx_px_s": self.spin_anom_vx.value(),
+            "vy_px_s": self.spin_anom_vy.value(),
+            "z_snr": self.spin_anom_snr.value(),
+            "psf_scale": self.spin_anom_psf_scale.value(),
+            "length_px": self.spin_anom_length.value(),
+            "width_px": self.spin_anom_width.value(),
+            "angle_rad": float(np.deg2rad(self.spin_anom_angle_deg.value())),
+        }
 
     def _load_anomaly_to_form(self, spec: AnomalySpec) -> None:
         self._loading_anom_form = True
         try:
-            idx_k = self.cmb_anom_kind.findText(spec.kind)
-            if idx_k >= 0:
-                self.cmb_anom_kind.setCurrentIndex(idx_k)
-            mode = spec.effective_motion_mode()
-            idx_m = self.cmb_anom_motion.findData(mode)
-            if idx_m >= 0:
-                self.cmb_anom_motion.setCurrentIndex(idx_m)
-
-            self.spin_anom_x.setValue(float(spec.xy_ref[0]))
-            self.spin_anom_y.setValue(float(spec.xy_ref[1]))
-            self.spin_anom_snr.setValue(float(spec.z_snr))
-            self.spin_anom_frame.setValue(0 if spec.duration_frames is None and spec.legacy_all_frames and spec.motion_mode is None else spec.frame)
-            if spec.duration_frames is None:
-                self.spin_anom_duration.setValue(0 if spec.legacy_all_frames else 1)
-            else:
-                self.spin_anom_duration.setValue(int(max(0, spec.duration_frames)))
-            self.spin_anom_vx.setValue(float(spec.vx_px_s))
-            self.spin_anom_vy.setValue(float(spec.vy_px_s))
-            self.spin_anom_psf_scale.setValue(float(spec.psf_scale))
-            self.spin_anom_length.setValue(float(spec.length_px))
-            self.spin_anom_width.setValue(float(spec.width_px))
+            self.cmb_anom_kind.setCurrentIndex(self.cmb_anom_kind.findData(spec.kind))
+            self.cmb_anom_motion.setCurrentIndex(self.cmb_anom_motion.findData(spec.effective_motion_mode()))
+            legacy_full = spec.duration_frames is None and spec.legacy_all_frames
+            self.spin_anom_frame.setValue(0 if legacy_full and spec.motion_mode is None else spec.frame)
+            to_end = legacy_full or (spec.duration_frames is not None and spec.duration_frames <= 0)
+            self.chk_anom_to_end.setChecked(to_end)
+            self.spin_anom_duration.setValue(max(1, spec.duration_frames or 1))
+            self.spin_anom_x.setValue(spec.xy_ref[0])
+            self.spin_anom_y.setValue(spec.xy_ref[1])
+            self.spin_anom_vx.setValue(spec.vx_px_s)
+            self.spin_anom_vy.setValue(spec.vy_px_s)
+            self.spin_anom_snr.setValue(spec.z_snr)
+            self.spin_anom_psf_scale.setValue(spec.psf_scale)
+            self.spin_anom_length.setValue(spec.length_px)
+            self.spin_anom_width.setValue(spec.width_px)
             self.spin_anom_angle_deg.setValue(float(np.rad2deg(spec.angle_rad)))
         finally:
             self._loading_anom_form = False
         self._update_anom_form_visibility()
 
+    def _validate_anomaly_position(self, *_args) -> bool:
+        if self._loading_anom_form or self._anom_draft_baseline is None:
+            return True
+        width, height, frames = self.spin_width.value(), self.spin_height.value(), self.spin_frames.value()
+        frame = self.spin_anom_frame.value()
+        xy = (self.spin_anom_x.value(), self.spin_anom_y.value())
+        check_all = self._editing_anom_row is None
+        check_frame = check_all or frame != self._anom_draft_baseline["frame"]
+        check_xy = check_all or xy != self._anom_draft_baseline["xy_ref"]
+        frame_error = f"起始帧必须在 0–{frames - 1} 之间。" if check_frame and not 0 <= frame < frames else ""
+        xy_error = (
+            f"参考位置必须在 X 0–{width - 1}、Y 0–{height - 1} 之间。"
+            if check_xy and not (0 <= xy[0] <= width - 1 and 0 <= xy[1] <= height - 1) else ""
+        )
+        for label, error in ((self.lbl_anom_frame_error, frame_error), (self.lbl_anom_xy_error, xy_error)):
+            label.setText(error)
+            label.setVisible(bool(error))
+        return not (frame_error or xy_error)
+
+    def _open_anomaly_editor(self, row: int | None, spec: AnomalySpec) -> None:
+        self._editing_anom_row = row
+        self._load_anomaly_to_form(spec)
+        self._anom_draft_baseline = self._anomaly_form_values()
+        self.lbl_anom_editor_title.setText("新建异常" if row is None else f"编辑异常 {row + 1}")
+        self.btn_submit_anom.setText("添加异常" if row is None else "应用修改")
+        self.anom_pages.setCurrentWidget(self.anom_editor_page)
+        self.anom_editor_scroll.verticalScrollBar().setValue(0)
+        self._validate_anomaly_position()
+        self._refresh_anomaly_pick()
+        self.cmb_anom_kind.setFocus()
+
+    def _on_new_anomaly(self) -> None:
+        x = min(120, self.spin_width.value() - 1)
+        y = min(100, self.spin_height.value() - 1)
+        self._open_anomaly_editor(None, AnomalySpec(
+            kind="transient", xy_ref=(x, y), z_snr=20.0, duration_frames=1,
+            vx_px_s=12.0, vy_px_s=4.0,
+        ))
+
+    def _on_edit_anomaly(self) -> None:
+        row = self._selected_anom_row
+        if 0 <= row < len(self._anomalies):
+            self._open_anomaly_editor(row, self._anomalies[row])
+
+    def _close_anomaly_editor(self) -> None:
+        self.btn_pick_anom.setChecked(False)
+        self._editing_anom_row = None
+        self._anom_draft_baseline = None
+        self.anom_pages.setCurrentWidget(self.anom_list_page)
+
+    def _warn_about_anomaly_draft(self) -> bool:
+        if self._anom_draft_baseline is None:
+            return False
+        for spin in self.anom_editor_page.findChildren(QAbstractSpinBox):
+            spin.interpretText()
+        if self._anomaly_form_values() == self._anom_draft_baseline:
+            return False
+        self.param_tabs.setCurrentWidget(self.anom_pages)
+        QMessageBox.information(self, "有未提交的异常", "请先提交或取消当前异常草稿，再继续操作。")
+        return True
+
+    def _submit_anomaly(self) -> None:
+        if self._anom_draft_baseline is None:
+            return
+        for spin in self.anom_editor_page.findChildren(QAbstractSpinBox):
+            spin.interpretText()
+        if not self._validate_anomaly_position():
+            field = self.spin_anom_frame if self.lbl_anom_frame_error.text() else self.spin_anom_x
+            self.anom_editor_scroll.ensureWidgetVisible(field)
+            field.setFocus()
+            return
+
+        values = self._anomaly_form_values()
+        row = self._editing_anom_row
+        if row is None:
+            if values["motion_mode"] != "sky_drift":
+                values.update(vx_px_s=0.0, vy_px_s=0.0)
+            values["persistent"] = values["motion_mode"] != "sensor_fixed" and values["duration_frames"] == 0
+            self._anomalies.append(AnomalySpec(**values))
+            self._selected_anom_row = len(self._anomalies) - 1
+            self._mark_preview_dirty()
+        else:
+            original = self._anomalies[row]
+            changes = {
+                field: value for field, value in values.items()
+                if value != self._anom_draft_baseline[field]
+            }
+            if changes:
+                if "xy_ref" in changes:
+                    changes["xy_ref"] = tuple(
+                        old if value == baseline else value
+                        for old, value, baseline in zip(
+                            original.xy_ref, values["xy_ref"], self._anom_draft_baseline["xy_ref"]
+                        )
+                    )
+                updated = replace(original, **changes)
+                # Old kinds supplied implicit timing and motion. Freeze those
+                # defaults when changing kind would otherwise change them.
+                if "kind" in changes and updated.legacy_all_frames != original.legacy_all_frames:
+                    if updated.duration_frames is None:
+                        updated = replace(
+                            updated,
+                            duration_frames=self._anom_draft_baseline["duration_frames"],
+                            frame=0 if original.legacy_all_frames and "frame" not in changes else updated.frame,
+                        )
+                    if updated.motion_mode is None:
+                        updated = replace(updated, motion_mode=original.effective_motion_mode())
+                if original.duration_frames is None and original.legacy_all_frames:
+                    if "frame" in changes and updated.duration_frames is None:
+                        updated = replace(updated, duration_frames=0)
+                    if original.motion_mode is None and (updated.motion_mode is not None or updated.duration_frames is not None):
+                        updated = replace(updated, frame=values["frame"])
+                self._anomalies[row] = updated
+                self._mark_preview_dirty()
+
+        self._close_anomaly_editor()
+        self._refresh_anomaly_list()
+
     def _update_anomaly_count(self) -> None:
         total = len(self._anomalies)
         enabled = sum(a.enabled for a in self._anomalies)
-        suffix = f" (已启用 {enabled})" if enabled < total else ""
-        self.lbl_anom_count.setText(f"当前异常数: {total}{suffix}")
+        self.lbl_anom_count.setText(f"异常 {total} 项，已启用 {enabled} 项")
 
-    def _refresh_anomaly_table(self) -> None:
-        self._updating_anom_table = True
+    def _anomaly_summary(self, spec: AnomalySpec) -> str:
+        total = self.spin_frames.value()
+        if spec.duration_frames is None and spec.legacy_all_frames:
+            frames = "全序列"
+        elif spec.frame >= total:
+            frames = f"第 {spec.frame} 帧起（超出序列）"
+        elif spec.duration_frames is not None and spec.duration_frames <= 0:
+            frames = f"第 {spec.frame} 帧至末帧"
+        else:
+            start = max(0, spec.frame)
+            end = min(total, start + spec.effective_duration_frames(total)) - 1
+            frames = f"第 {start} 帧" if start == end else f"第 {start}–{end} 帧"
+        return f"{frames} · {_ANOMALY_MOTIONS[spec.effective_motion_mode()]} · SNR {spec.z_snr:g}"
+
+    def _refresh_anomaly_list(self) -> None:
+        self.anom_list.blockSignals(True)
         try:
-            self.anom_table.setRowCount(len(self._anomalies))
-            mode_short = {
-                "sensor_fixed": "固定",
-                "sky_locked": "锁星",
-                "sky_drift": "自主",
-            }
-            for row, a in enumerate(self._anomalies):
-                chk_item = QTableWidgetItem()
-                chk_item.setFlags(
-                    Qt.ItemFlag.ItemIsEnabled
-                    | Qt.ItemFlag.ItemIsSelectable
-                    | Qt.ItemFlag.ItemIsUserCheckable
-                )
-                chk_item.setCheckState(Qt.CheckState.Checked if a.enabled else Qt.CheckState.Unchecked)
-                self.anom_table.setItem(row, 0, chk_item)
-
-                mode = a.effective_motion_mode()
-                if a.duration_frames is None:
-                    frame_str = "全帧" if a.legacy_all_frames else f"f{a.frame}"
-                elif a.duration_frames <= 0:
-                    frame_str = f"f{a.frame}~末"
-                elif a.duration_frames == 1:
-                    frame_str = f"f{a.frame}"
-                else:
-                    frame_str = f"f{a.frame}+{a.duration_frames}"
-
-                if a.kind == "streak":
-                    detail = f"L={a.length_px:.0f} W={a.width_px:.1f} {np.rad2deg(a.angle_rad):.0f}°"
-                else:
-                    detail = "脉冲" if a.psf_scale <= 0.0 else f"PSF×{a.psf_scale:.1f}"
-                if mode == "sky_drift":
-                    detail += f" v=({a.vx_px_s:.1f},{a.vy_px_s:.1f})"
-
-                vals = (
-                    a.kind,
-                    mode_short.get(mode, mode),
-                    frame_str,
-                    f"{a.z_snr:.1f}",
-                    f"({a.xy_ref[0]:.0f},{a.xy_ref[1]:.0f}) {detail}",
-                )
-                for col, text in enumerate(vals, start=1):
-                    self.anom_table.setItem(row, col, QTableWidgetItem(text))
+            self.anom_list.clear()
+            for row, spec in enumerate(self._anomalies):
+                title = f"{row + 1} · {_ANOMALY_KINDS.get(spec.kind, spec.kind)}"
+                item = QListWidgetItem(self.anom_list)
+                item.setData(Qt.ItemDataRole.AccessibleTextRole, title)
+                card = QWidget()
+                layout = QVBoxLayout(card)
+                layout.setContentsMargins(6, 4, 6, 4)
+                layout.setSpacing(2)
+                header = QHBoxLayout()
+                toggle = QCheckBox()
+                toggle.setAccessibleName(f"启用异常 {row + 1}")
+                toggle.setToolTip("启用此异常")
+                toggle.setChecked(spec.enabled)
+                toggle.toggled.connect(lambda checked, i=row: self._on_anom_enabled(i, checked))
+                header.addWidget(toggle)
+                header.addWidget(QLabel(title), stretch=1)
+                layout.addLayout(header)
+                summary = QLabel(self._anomaly_summary(spec), objectName="anomaly_summary")
+                summary.setWordWrap(True)
+                layout.addWidget(summary)
+                self.anom_list.setItemWidget(item, card)
+            self.anom_list.setCurrentRow(self._selected_anom_row)
         finally:
-            self._updating_anom_table = False
-
+            self.anom_list.blockSignals(False)
+        self._resize_anomaly_items()
+        self._on_anom_row_changed(self.anom_list.currentRow())
+        if self.anom_list.currentItem() is not None:
+            self.anom_list.scrollToItem(self.anom_list.currentItem())
         self._update_anomaly_count()
-        has_sel = 0 <= self._selected_anom_row < len(self._anomalies)
-        self.btn_update_anom.setEnabled(has_sel)
-        self.btn_del_anom.setEnabled(has_sel)
+        self.btn_clear_anomalies.setVisible(bool(self._anomalies))
 
-    def _on_add_anomaly(self) -> None:
-        spec = self._build_anomaly_from_form(enabled=True)
-        self._anomalies.append(spec)
-        self._selected_anom_row = len(self._anomalies) - 1
-        self._refresh_anomaly_table()
-        self._mark_preview_dirty()
-        self.anom_table.selectRow(self._selected_anom_row)
+    def _resize_anomaly_items(self) -> None:
+        width = self.anom_list.viewport().width()
+        for row in range(self.anom_list.count()):
+            item = self.anom_list.item(row)
+            card = self.anom_list.itemWidget(item)
+            if card is not None:
+                item.setSizeHint(QSize(0, card.layout().totalHeightForWidth(width)))
 
-    def _on_update_anomaly(self) -> None:
-        row = self._selected_anom_row
-        if not (0 <= row < len(self._anomalies)):
-            return
-        prev_enabled = self._anomalies[row].enabled
-        self._anomalies[row] = self._build_anomaly_from_form(enabled=prev_enabled)
-        self._refresh_anomaly_table()
-        self._mark_preview_dirty()
-        self.anom_table.selectRow(row)
+    def _update_anomaly_summaries(self) -> None:
+        for row in range(self.anom_list.count()):
+            card = self.anom_list.itemWidget(self.anom_list.item(row))
+            card.findChild(QLabel, "anomaly_summary").setText(self._anomaly_summary(self._anomalies[row]))
+        self._resize_anomaly_items()
 
     def _on_delete_anomaly(self) -> None:
         row = self._selected_anom_row
-        if not (0 <= row < len(self._anomalies)):
-            return
-        self._anomalies.pop(row)
-        if not self._anomalies:
-            self._selected_anom_row = -1
-        else:
+        if 0 <= row < len(self._anomalies):
+            self._anomalies.pop(row)
             self._selected_anom_row = min(row, len(self._anomalies) - 1)
-        self._refresh_anomaly_table()
-        self._mark_preview_dirty()
-        if self._selected_anom_row >= 0:
-            self.anom_table.selectRow(self._selected_anom_row)
-            self._load_anomaly_to_form(self._anomalies[self._selected_anom_row])
+            self._refresh_anomaly_list()
+            self._mark_preview_dirty()
 
     def _on_clear_anomalies(self) -> None:
-        self._anomalies.clear()
-        self._selected_anom_row = -1
-        self._refresh_anomaly_table()
-        self._mark_preview_dirty()
-
-    def _on_anom_row_changed(self, row: int, *_args) -> None:
-        if not self._updating_anom_table and 0 <= row < len(self._anomalies):
-            self._selected_anom_row = row
-            self._load_anomaly_to_form(self._anomalies[row])
-            self.btn_update_anom.setEnabled(True)
-            self.btn_del_anom.setEnabled(True)
-
-    def _on_anom_item_changed(self, item: QTableWidgetItem) -> None:
-        if self._updating_anom_table or item.column() != 0:
+        if not self._anomalies:
             return
-        row = item.row()
-        if 0 <= row < len(self._anomalies):
-            checked = item.checkState() == Qt.CheckState.Checked
-            self._anomalies[row] = replace(self._anomalies[row], enabled=checked)
-            self._update_anomaly_count()
+        answer = QMessageBox.question(
+            self, "清空异常", f"清空全部 {len(self._anomalies)} 项异常？",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if answer == QMessageBox.StandardButton.Yes:
+            self._anomalies.clear()
+            self._selected_anom_row = -1
+            self._refresh_anomaly_list()
             self._mark_preview_dirty()
+
+    def _on_anom_row_changed(self, row: int) -> None:
+        self._selected_anom_row = row
+        self.btn_edit_anom.setEnabled(row >= 0)
+        self.btn_del_anom.setEnabled(row >= 0)
+
+    def _on_anom_enabled(self, row: int, enabled: bool) -> None:
+        self._anomalies[row] = replace(self._anomalies[row], enabled=enabled)
+        self._update_anomaly_count()
+        self._mark_preview_dirty()
 
     def _on_attitude_changed(self, *_args) -> None:
         manual = self.cmb_attitude.currentData() == "manual"
@@ -1324,9 +1473,10 @@ class StarSimMainWindow(QMainWindow):
         self.spin_weak_min.setValue(float(cfg.weak_peak_snr_min))
         self.spin_weak_max.setValue(float(cfg.weak_peak_snr_max))
 
+        self._close_anomaly_editor()
         self._anomalies = list(snapshot.anomalies)
         self._selected_anom_row = -1
-        self._refresh_anomaly_table()
+        self._refresh_anomaly_list()
 
         self._apply_catalog_path(
             snapshot.catalog_path, notify=notify_catalog_missing
@@ -1375,6 +1525,8 @@ class StarSimMainWindow(QMainWindow):
         self._show_status_message(f"已保存参数预设: {saved}")
 
     def _on_load_preset(self) -> None:
+        if self._warn_about_anomaly_draft():
+            return
         path, _ = QFileDialog.getOpenFileName(
             self,
             "加载参数预设",
@@ -1396,6 +1548,8 @@ class StarSimMainWindow(QMainWindow):
         self._show_status_message(f"已加载参数预设: {name} ({path})")
 
     def _on_reset_default_parameters(self) -> None:
+        if self._warn_about_anomaly_draft():
+            return
         self._reset_default_parameters()
         self._show_status_message("已恢复默认参数")
 
@@ -1465,7 +1619,7 @@ class StarSimMainWindow(QMainWindow):
             self._reset_default_parameters()
 
     def _on_generate_preview(self) -> None:
-        if self._thread is not None:
+        if self._thread is not None or self._warn_about_anomaly_draft():
             return
         try:
             cam, cfg, seed = self._collect_params()
@@ -1476,6 +1630,7 @@ class StarSimMainWindow(QMainWindow):
         if estimate.exceeds_warning and not self._confirm_large_render(estimate):
             self._show_status_message("已取消生成：预计内存占用过高")
             return
+        self.btn_pick_anom.setChecked(False)
         self.btn_load_scene.setEnabled(False)
         self.btn_generate.setEnabled(False)
         self.btn_save.setEnabled(False)
@@ -1531,6 +1686,7 @@ class StarSimMainWindow(QMainWindow):
     def _set_scene(
         self, scene: SimulatedScene, *, saved_path: str | Path | None = None
     ) -> None:
+        self.btn_pick_anom.setChecked(False)
         self._play_timer.stop()
         self.btn_play.setChecked(False)
         if self._star_inspector is not None:
@@ -1570,6 +1726,7 @@ class StarSimMainWindow(QMainWindow):
 
     def _on_frame_changed(self, idx: int) -> None:
         self._current_frame = int(idx)
+        self._refresh_anomaly_pick()
         self.highlight_scatter.clear()
         self.lbl_cursor_status.setText(_EMPTY_CURSOR_READOUT)
         self._render_current_frame()
@@ -1600,7 +1757,7 @@ class StarSimMainWindow(QMainWindow):
         img = self._scene.images[k]
         self.image_item.setImage(img, autoLevels=False)
         self.lbl_frame_info.setText(
-            f"帧: {k + 1}/{self._scene.num_frames} (t={self._scene.times_s[k]:.2f}s)"
+            f"第 {k} 帧（共 {self._scene.num_frames} 帧，t={self._scene.times_s[k]:.2f}s）"
         )
 
         truth_k = self._scene.stars_per_frame[k]
@@ -1737,6 +1894,13 @@ class StarSimMainWindow(QMainWindow):
         self._show_status_message(f"已导出星点 CSV: {path}")
 
     def eventFilter(self, watched, event) -> bool:
+        anomaly_list = getattr(self, "anom_list", None)
+        if (
+            anomaly_list is not None
+            and watched is anomaly_list.viewport()
+            and event.type() == QEvent.Type.Resize
+        ):
+            self._resize_anomaly_items()
         if watched is getattr(self, "_preview_viewport", None) and event.type() == QEvent.Type.Leave:
             self.lbl_cursor_status.setText(_EMPTY_CURSOR_READOUT)
         return super().eventFilter(watched, event)
@@ -1760,14 +1924,18 @@ class StarSimMainWindow(QMainWindow):
         if not self.plot_item.vb.sceneBoundingRect().contains(scene_pos):
             return
         pt = self.plot_item.vb.mapSceneToView(scene_pos)
-        w = self._scene.camera.width if self._scene is not None else int(self.spin_width.value())
-        h = self._scene.camera.height if self._scene is not None else int(self.spin_height.value())
-        px = float(np.clip(pt.x(), 0.0, max(w - 1, 0)))
-        py = float(np.clip(pt.y(), 0.0, max(h - 1, 0)))
-        self.spin_anom_x.setValue(px)
-        self.spin_anom_y.setValue(py)
+        if self._scene is None or not self.image_item.boundingRect().contains(pt):
+            return
+        width, height = self._scene.camera.width, self._scene.camera.height
+        if not (0 <= pt.x() < width and 0 <= pt.y() < height):
+            return
+        self.spin_anom_frame.setValue(self._current_frame)
+        self.spin_anom_x.setValue(min(pt.x(), width - 1))
+        self.spin_anom_y.setValue(min(pt.y(), height - 1))
         self.btn_pick_anom.setChecked(False)
-        self.statusBar().showMessage(f"已拾取异常坐标: ({px:.1f}, {py:.1f})")
+        self._show_status_message(
+            f"已在第 {self._current_frame} 帧拾取 ({self.spin_anom_x.value():.1f}, {self.spin_anom_y.value():.1f})"
+        )
         event.accept()
 
     def _on_save_scene(self) -> None:
@@ -1802,14 +1970,17 @@ class StarSimMainWindow(QMainWindow):
             QMessageBox.critical(self, "保存失败", str(exc))
 
     def _on_open_saved_scene(self) -> None:
+        if self._warn_about_anomaly_draft():
+            return
         scene_dir = QFileDialog.getExistingDirectory(self, "选择已保存的场景目录（含 metadata.json）")
         if not scene_dir:
             return
         try:
             scene = load_scene(scene_dir)
+            self._close_anomaly_editor()
             self._anomalies = list(scene.anomalies)
             self._selected_anom_row = -1
-            self._refresh_anomaly_table()
+            self._refresh_anomaly_list()
             self._set_scene(scene, saved_path=scene_dir)
             self._show_status_message(f"已加载场景: {scene_dir}")
         except Exception as exc:

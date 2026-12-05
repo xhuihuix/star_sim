@@ -2,6 +2,7 @@
 
 import os
 import time
+from dataclasses import replace
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 import numpy as np
@@ -9,20 +10,24 @@ import pytest
 
 pytest.importorskip("PySide6")
 pytest.importorskip("pyqtgraph")
+from PySide6.QtCore import QPointF, Qt
+from PySide6.QtTest import QTest
 from PySide6.QtWidgets import (
     QAbstractSpinBox,
     QApplication,
     QCheckBox,
     QComboBox,
+    QLabel,
+    QMessageBox,
     QScrollArea,
     QTabWidget,
 )
 
-from star_sim import CameraModel, FrameStarTruth, SimConfig, SimulatedScene
+from star_sim import AnomalySpec, CameraModel, FrameStarTruth, SimConfig, SimulatedScene
 from star_sim.gui import main_window
 
 
-def _dummy_scene(num_frames: int = 2) -> SimulatedScene:
+def _dummy_scene(num_frames: int = 2, size: int = 8) -> SimulatedScene:
     empty = FrameStarTruth(
         star_ids=np.empty(0, dtype=np.int64),
         mags=np.empty(0, dtype=np.float64),
@@ -33,10 +38,10 @@ def _dummy_scene(num_frames: int = 2) -> SimulatedScene:
     )
     rotations = np.repeat(np.eye(3)[None, :, :], num_frames, axis=0)
     return SimulatedScene(
-        images=np.zeros((num_frames, 8, 8), dtype=np.uint16),
+        images=np.zeros((num_frames, size, size), dtype=np.uint16),
         times_s=np.arange(num_frames, dtype=np.float64) * 0.4,
         rel_rotations=rotations,
-        camera=CameraModel.pinhole(width=8, height=8),
+        camera=CameraModel.pinhole(width=size, height=size),
         config=SimConfig(frames=num_frames),
         seed=7,
         R_true=rotations,
@@ -62,7 +67,9 @@ def test_left_panel_tabs_keep_parameter_widgets() -> None:
             "光度噪声",
             "异常注入",
         ]
-        assert all(isinstance(tabs.widget(i), QScrollArea) for i in range(tabs.count()))
+        assert all(isinstance(tabs.widget(i), QScrollArea) for i in range(3))
+        assert tabs.widget(3) is window.anom_pages
+        assert window.anom_pages.currentWidget() is window.anom_list_page
 
         def on_tab(index: int, widget) -> bool:
             return tabs.widget(index).isAncestorOf(widget)
@@ -198,7 +205,7 @@ def test_display_toggles_do_not_mark_preview_stale() -> None:
         QApplication.instance().processEvents()
 
 
-def test_catalog_and_anomaly_actions_mark_preview_stale() -> None:
+def test_catalog_and_anomaly_actions_mark_preview_stale(monkeypatch) -> None:
     window = _window()
     try:
         window._set_scene(_dummy_scene())
@@ -206,14 +213,20 @@ def test_catalog_and_anomaly_actions_mark_preview_stale() -> None:
         assert window._preview_dirty is True
 
         window._set_scene(_dummy_scene())
-        window._on_add_anomaly()
+        window.btn_new_anom.click()
+        window.btn_submit_anom.click()
         assert window._preview_dirty is True
-        assert window.lbl_anom_count.text() == "当前异常数: 1"
+        assert window.lbl_anom_count.text() == "异常 1 项，已启用 1 项"
 
         window._set_scene(_dummy_scene())
-        window._on_clear_anomalies()
+        monkeypatch.setattr(QMessageBox, "question", lambda *_: QMessageBox.StandardButton.No)
+        window.btn_clear_anomalies.click()
+        assert len(window._anomalies) == 1
+        assert not window._preview_dirty
+        monkeypatch.setattr(QMessageBox, "question", lambda *_: QMessageBox.StandardButton.Yes)
+        window.btn_clear_anomalies.click()
         assert window._preview_dirty is True
-        assert window.lbl_anom_count.text() == "当前异常数: 0"
+        assert window.lbl_anom_count.text() == "异常 0 项，已启用 0 项"
     finally:
         window.close()
         QApplication.instance().processEvents()
@@ -262,3 +275,218 @@ def test_confirm_dialog_defaults_to_no(monkeypatch) -> None:
     finally:
         window.close()
         QApplication.instance().processEvents()
+
+
+def test_anomaly_list_and_editor_fit_narrow_left_panel() -> None:
+    window = _window()
+    app = QApplication.instance()
+    try:
+        window.resize(1100, 590)
+        window.show()
+        window.param_tabs.setCurrentWidget(window.anom_pages)
+        window._anomalies = [
+            AnomalySpec(
+                kind="streak", frame=123, duration_frames=50,
+                motion_mode="sky_drift", z_snr=123.4,
+            )
+        ]
+        window.spin_frames.setValue(200)
+        window._refresh_anomaly_list()
+        app.processEvents()
+
+        assert window._splitter.sizes()[0] == 340
+        assert window.anom_list.horizontalScrollBar().maximum() == 0
+        item = window.anom_list.item(0)
+        card = window.anom_list.itemWidget(item)
+        summary = card.findChild(QLabel, "anomaly_summary")
+        assert summary.text() == "第 123–172 帧 · 相对星空自主运动 · SNR 123.4"
+        assert summary.wordWrap()
+        assert summary.height() >= summary.heightForWidth(summary.width())
+        point = window.anom_list.visualItemRect(item).center()
+        QTest.mouseClick(window.anom_list.viewport(), Qt.MouseButton.LeftButton, pos=point)
+        assert window.anom_pages.currentWidget() is window.anom_list_page
+        QTest.mouseDClick(window.anom_list.viewport(), Qt.MouseButton.LeftButton, pos=point)
+        assert window.anom_pages.currentWidget() is window.anom_editor_page
+        app.processEvents()
+        assert window.anom_editor_scroll.horizontalScrollBar().maximum() == 0
+        scroll = window.anom_editor_scroll.verticalScrollBar()
+        assert scroll.maximum() > 0
+        scroll.setValue(scroll.maximum())
+        assert window.spin_anom_angle_deg.isVisible()
+        assert window.btn_submit_anom.isVisible()
+        assert not window.anom_editor_scroll.isAncestorOf(window.btn_submit_anom)
+        assert window.btn_cancel_anom.isVisible()
+    finally:
+        window.close()
+        app.processEvents()
+
+
+def test_anomaly_draft_validation_defaults_and_commit(monkeypatch) -> None:
+    window = _window()
+    try:
+        window._set_scene(_dummy_scene())
+        window.btn_new_anom.click()
+        window.spin_anom_frame.setValue(window.spin_frames.value())
+        window.spin_anom_x.setValue(window.spin_width.value())
+        window.btn_submit_anom.click()
+        assert window.lbl_anom_frame_error.text()
+        assert window.lbl_anom_xy_error.text()
+        assert not window._anomalies
+        assert not window._preview_dirty
+
+        messages = []
+        monkeypatch.setattr(QMessageBox, "information", lambda *_args: messages.append(_args[2]))
+        window.btn_generate.click()
+        assert messages and "提交或取消" in messages[0]
+        assert window._thread is None
+        window.btn_cancel_anom.click()
+        assert not window._anomalies and not window._preview_dirty
+
+        for kind, default_motion, to_end in (
+            ("transient", "sensor_fixed", False),
+            ("streak", "sensor_fixed", False),
+            ("star", "sky_locked", True),
+        ):
+            window.btn_new_anom.click()
+            window.cmb_anom_kind.setCurrentIndex(window.cmb_anom_kind.findData(kind))
+            assert window.cmb_anom_motion.currentData() == default_motion
+            assert window.chk_anom_to_end.isChecked() == to_end
+            assert window.anom_form.isRowVisible(window.spin_anom_psf_scale) == (kind != "streak")
+            assert window.anom_form.isRowVisible(window.spin_anom_length) == (kind == "streak")
+            if kind == "streak":
+                window.cmb_anom_motion.setCurrentIndex(window.cmb_anom_motion.findData("sky_drift"))
+                assert window.anom_form.isRowVisible(window.w_anom_vel)
+            window.btn_submit_anom.click()
+            assert window._anomalies[-1].kind == kind
+
+        assert [a.motion_mode for a in window._anomalies] == ["sensor_fixed", "sky_drift", "sky_locked"]
+        assert [a.duration_frames for a in window._anomalies] == [1, 1, 0]
+        assert window.anom_list.currentRow() == 2
+        window._set_scene(_dummy_scene())
+        toggle = window.anom_list.itemWidget(window.anom_list.item(2)).findChild(QCheckBox)
+        toggle.click()
+        assert not window._anomalies[2].enabled
+        assert window.lbl_anom_count.text() == "异常 3 项，已启用 2 项"
+        assert window._preview_dirty
+        window._set_scene(_dummy_scene())
+        window.btn_del_anom.click()
+        assert window.anom_list.currentRow() == 1
+        assert window._preview_dirty
+    finally:
+        window.close()
+        QApplication.instance().processEvents()
+
+
+def test_edit_legacy_anomaly_preserves_untouched_values() -> None:
+    window = _window()
+    try:
+        legacy = AnomalySpec(
+            kind="star", frame=4, xy_ref=(11.234, 17.654), angle_rad=0.123456,
+            psf_scale=1.2345, enabled=False,
+        )
+        window._anomalies = [legacy]
+        window._refresh_anomaly_list()
+        window.anom_list.setCurrentRow(0)
+        window._set_scene(_dummy_scene())
+
+        window.btn_edit_anom.click()
+        assert window.spin_anom_frame.value() == 0
+        assert window.chk_anom_to_end.isChecked()
+        window.btn_submit_anom.click()
+        assert window._anomalies[0] == legacy
+        assert not window._preview_dirty
+
+        window.btn_edit_anom.click()
+        window.spin_anom_y.setValue(18.0)
+        window.btn_cancel_anom.click()
+        assert window._anomalies[0] == legacy
+        assert not window._preview_dirty
+        assert window.anom_list.currentRow() == 0
+
+        window.btn_edit_anom.click()
+        window.spin_anom_y.setValue(18.0)
+        window.btn_submit_anom.click()
+        assert window._anomalies[0] == replace(legacy, xy_ref=(11.234, 18.0))
+        assert window._preview_dirty
+
+        window.btn_edit_anom.click()
+        window.cmb_anom_kind.setCurrentIndex(window.cmb_anom_kind.findData("streak"))
+        assert window.chk_anom_to_end.isChecked()
+        assert window.cmb_anom_motion.currentData() == "sky_locked"
+        window.btn_submit_anom.click()
+        updated = window._anomalies[0]
+        assert updated.effective_motion_mode() == "sky_locked"
+        assert updated.frame == 0
+        assert updated.duration_frames == 0
+        assert not updated.enabled
+        assert updated.angle_rad == legacy.angle_rad
+    finally:
+        window.close()
+        QApplication.instance().processEvents()
+
+
+def test_anomaly_canvas_picker_uses_current_frame_and_image_bounds() -> None:
+    class CanvasClick:
+        def __init__(self, x, y):
+            self.position = window.plot_item.vb.mapViewToScene(QPointF(x, y))
+            self.accepted = False
+
+        def button(self):
+            return Qt.MouseButton.LeftButton
+
+        def scenePos(self):
+            return self.position
+
+        def accept(self):
+            self.accepted = True
+
+    window = _window()
+    app = QApplication.instance()
+    try:
+        window.show()
+        window.param_tabs.setCurrentWidget(window.anom_pages)
+        window.spin_width.setValue(64)
+        window.spin_height.setValue(64)
+        window.spin_frames.setValue(3)
+        window.btn_new_anom.click()
+        assert not window.btn_pick_anom.isEnabled()
+
+        window._set_scene(_dummy_scene(3, size=64))
+        window.slider_frame.setValue(2)
+        window.plot_item.vb.setRange(xRange=(-15, 70), yRange=(-15, 70), padding=0)
+        app.processEvents()
+        window.btn_play.click()
+        assert window._play_timer.isActive()
+        window.btn_pick_anom.click()
+        assert not window._play_timer.isActive()
+
+        outside = CanvasClick(-3, 12)
+        assert window.plot_item.vb.sceneBoundingRect().contains(outside.scenePos())
+        window._on_mouse_clicked(outside)
+        assert not outside.accepted and window.btn_pick_anom.isChecked()
+        QTest.keyClick(window, Qt.Key.Key_Escape)
+        assert not window.btn_pick_anom.isChecked()
+
+        window.btn_pick_anom.click()
+        inside = CanvasClick(13.25, 24.5)
+        window._on_mouse_clicked(inside)
+        assert inside.accepted and not window.btn_pick_anom.isChecked()
+        assert window.spin_anom_frame.value() == 2
+        assert window.spin_anom_x.value() == pytest.approx(13.25, abs=0.06)
+        assert window.spin_anom_y.value() == pytest.approx(24.5)
+        assert not window._preview_dirty
+        window.btn_submit_anom.click()
+        assert window._anomalies[0].frame == 2
+
+        window.btn_edit_anom.click()
+        assert window.btn_pick_anom.isEnabled()
+        assert "旧预览" in window.lbl_anom_pick_hint.text()
+        window.spin_frames.setValue(2)
+        assert not window.btn_pick_anom.isEnabled()
+        window.slider_frame.setValue(1)
+        assert window.btn_pick_anom.isEnabled()
+        window.spin_width.setValue(65)
+        assert not window.btn_pick_anom.isEnabled()
+    finally:
+        window.close()
+        app.processEvents()

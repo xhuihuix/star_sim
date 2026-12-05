@@ -215,7 +215,7 @@ def test_apply_snapshot_updates_controls_and_marks_preview_stale() -> None:
         assert window.spin_bright_snr.value() == pytest.approx(25.0)
         assert window.spin_weak_min.value() == pytest.approx(1.0)
         assert window.spin_weak_max.value() == pytest.approx(2.0)
-        assert window.lbl_anom_count.text() == "当前异常数: 2"
+        assert window.lbl_anom_count.text() == "异常 2 项，已启用 2 项"
         assert window._anomalies == snapshot.anomalies
         assert window._catalog_path == ""
         assert window._preview_dirty is True
@@ -254,7 +254,7 @@ def test_reset_default_parameters_restores_gui_defaults() -> None:
         assert window.spin_sigma0.value() == pytest.approx(20.0)
         assert window.cmb_photometry.currentData() == "catalog"
         assert window._anomalies == []
-        assert window.lbl_anom_count.text() == "当前异常数: 0"
+        assert window.lbl_anom_count.text() == "异常 0 项，已启用 0 项"
         assert window._catalog_path == ""
         assert "内置合成星表" in window._catalog_source
     finally:
@@ -321,7 +321,6 @@ def test_close_saves_settings_and_new_window_restores_ui_and_last_params(
         window.spin_frames.setValue(5)
         window.spin_seed.setValue(99)
         window._anomalies = [AnomalySpec(kind="transient")]
-        window.lbl_anom_count.setText("当前异常数: 1")
         window._splitter.setSizes([410, 690, 340])
         window.param_tabs.setCurrentIndex(2)
         saved_sizes = window._splitter.sizes()
